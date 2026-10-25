@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>playmore-transport</artifactId>
+    <version>1.0-SNAPSHOT</version>
+
+    <!--
+      传输层模块：gRPC Server/Client + etcd 服务发现 + OTel 追踪 + 路由/负载均衡/治理。
+      依赖方向：transport → core（单向），禁止 import org.playmore.api.*。
+      Java 包名保持 org.playmore.common.transport.* 不变（仅 Maven 坐标独立）。
+    -->
+    <dependencies>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-core</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+
+        <!-- Vert.x gRPC Server & Client（替代集群 EventBus 跨服通讯）
+             原生实现，纯 Vert.x HTTP/2 传输；不再经 GrpcIoClient 桥接 grpc-java（旧路径已退役） -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-grpc-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-grpc-client</artifactId>
+        </dependency>
+
+        <!-- etcd 客户端（服务发现注册中心）。
+             ⚠️ 必须钉 0.8.5：jetcd-core 0.8.x 的 ClientConnectionManager 硬编码走
+             io.vertx.grpc.VertxChannelBuilder（不存在“排除 vertx 后回退 grpc-java 传输”的路径），
+             而 0.8.6 的 jetcd-grpc 编译基线已切到 vertx-grpc 5.0.5（存根引用
+             io.vertx.core.internal.ContextInternal，4.5 栈无此类）。0.8.5 是最后一个
+             基于 Vert.x 4.5 线（vertx-grpc 4.5.13）编译的版本，与 4.5 LTS 栈兼容 -->
+        <dependency>
+            <groupId>io.etcd</groupId>
+            <artifactId>jetcd-core</artifactId>
+            <version>0.8.5</version>
+            <exclusions>
+                <!-- 排除 jetcd 传递的所有 vertx 模块，统一由下方显式 vertx-grpc 依赖 +
+                     vertx-stack-depchain BOM 管理版本（对齐 4.5.35，VertxVersionArchTest layer1 上锁） -->
+                <exclusion>
+                    <groupId>io.vertx</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <!-- jetcd 0.8.x 运行期硬依赖：VertxChannelBuilder（建 etcd 通道）+ io.vertx.grpc.stub.ClientCalls
+             （jetcd-grpc 存根回调），均在本构件中；版本由 vertx-stack-depchain BOM 管理 -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-grpc</artifactId>
+        </dependency>
+
+        <!--
+          grpc-java 仅保留两个库的少量类型（不再生成 *Grpc stub）：
+            grpc-api  —— io.grpc.Status/StatusException/StatusRuntimeException（容错与失败分类）
+            grpc-stub —— io.grpc.stub.StreamObserver（jetcd keepAlive/watch、GrpcHelper.futureObserver）
+          注意：jetcd 经 jetcd-grpc 传递依赖 grpc-netty/grpc-core，故 io.grpc 运行时仍存在，
+          但本框架的 RPC 流量全程走 Vert.x 原生 HTTP/2，不再经过 grpc-java 传输。
+          版本必须与 jetcd-grpc 0.8.5 传递的 grpc-core/grpc-netty（1.70.0）对齐，
+          避免 grpc 各构件跨版本混排。
+        -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-api</artifactId>
+            <version>1.70.0</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-stub</artifactId>
+            <version>1.70.0</version>
+        </dependency>
+        <!-- vertx-grpc 4.5.35 传递的 grpc-netty/grpc-protobuf 为 1.65.0，钉到 1.70.0
+             与 jetcd-grpc 0.8.5 的 grpc-core 对齐，避免 grpc 构件跨版本混排 -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty</artifactId>
+            <version>1.70.0</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-protobuf</artifactId>
+            <version>1.70.0</version>
+        </dependency>
+        <!-- grpc-api 编译期注解依赖（@CheckReturnValue 等），防止传递解析失败 -->
+        <dependency>
+            <groupId>com.google.errorprone</groupId>
+            <artifactId>error_prone_annotations</artifactId>
+            <version>2.36.0</version>
+        </dependency>
+
+        <!-- ==================== OpenTelemetry 分布式追踪 ==================== -->
+        <!--
+          仅保留 OTel API：SDK（TracerProvider/Sampler/BatchSpanProcessor/OTLP Exporter）
+          由启动期 -javaagent 加载的 OpenTelemetry Java Agent 作为唯一所有者提供
+          （见 docs/opentelemetry-tracing.md / 文档 doc/refactor/opentelemetry-tracing-unification-plan.md）。
+          应用代码只经 GlobalOpenTelemetry 获取 Tracer / Propagator；
+          未加载 Agent 时所有自定义埋点自动退化为 noop，不影响业务。
+          禁止把 opentelemetry-sdk / opentelemetry-exporter-otlp 加回运行时依赖
+          （会形成第二套 Provider，产生重复 Span 与上下文不一致）。
+        -->
+        <dependency>
+            <groupId>io.opentelemetry</groupId>
+            <artifactId>opentelemetry-api</artifactId>
+            <version>1.46.0</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- protobuf + gRPC + Vert.x gRPC 生成链（ascopes 插件：JVM 插件在 JVM 内运行，
+                 不产生 winRun4J wrapper exe，从机制上免疫安全软件拦截）
+                 本模块编译传输层 proto：transport / gateway_disconnect / server_type / route_scope / lock -->
+            <plugin>
+                <groupId>io.github.ascopes</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <version>5.1.8</version>
+
+                <configuration>
+                    <!-- protoc 本体：Maven Central 官方签名 exe，版本与 protobuf-java 对齐 -->
+                    <protoc kind="binary-maven">
+                        <version>3.25.5</version>
+                    </protoc>
+
+                    <!-- proto 源目录（覆盖默认的 src/main/protobuf） -->
+                    <sourceDirectories>
+                        <sourceDirectory>${project.basedir}/src/main/proto</sourceDirectory>
+                    </sourceDirectories>
+
+                    <!-- 输出目录（registerAsCompilationRoot 默认 true，自动注册为编译根） -->
+                    <outputDirectory>${project.build.directory}/generated-sources/protobuf/java</outputDirectory>
+
+                    <!-- 不把 .proto 源打进产物 jar（4.x 起默认 true，必须显式关闭） -->
+                    <embedSourcesInClassOutputs>false</embedSourcesInClassOutputs>
+
+                    <!--
+                      vertx-grpc protoc 插件（vertx-grpc-protoc-plugin2）已随 4.5 降级退役：
+                      该插件产物是 5.x 形态（grpc.server.Service / StatusException / WireFormat），
+                      在 4.5 下无法编译。RPC 服务绑定类（Rpc*Service / Rpc*ServiceClient /
+                      Rpc*ServiceGrpcClient / Rpc*ServiceGrpcService）改由
+                      codegen 模块的 RpcVertxStubGenerator 从 playmore.rpc 自持生成，
+                      产出到 transport/src/main/java/org/playmore/common/transport/proto/ 并随仓库提交
+                      （手动生成物，generate.bat 触发；ArchUnit 有同名类防撞断言）。
+                    -->
+                </configuration>
+
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>generate</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+              依赖层上锁：与 TransportModuleArchTest（import 层）互补。
+              历史上 MetricsManager 归属不清曾导致 transport → api → transport 循环风险。
+              规则出处：AGENTS.md「上锁规则」。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-transport-no-api</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.playmore:playmore_api</exclude>
+                                    </excludes>
+                                    <message>
+                                        依赖方向必须为 core ← transport ← api 单向；
+                                        transport 依赖 api 会造成 Maven 模块循环（见 AGENTS.md 上锁规则）。
+                                    </message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

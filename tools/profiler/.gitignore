@@ -1,0 +1,10 @@
+# async-profiler 本体（由 install-profiler.sh 下载，不入库）
+async-profiler/
+
+# 采样产物与日志
+output/
+logs/
+
+# 第三方许可证副本（安装时生成）
+LICENSE.async-profiler
+NOTICE.async-profiler

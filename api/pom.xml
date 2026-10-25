@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>playmore_api</artifactId>
+    <version>1.0-SNAPSHOT</version>
+
+
+    <dependencies>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-core</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-transport</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+
+
+        <!-- protobuf（与游戏客户端通讯） -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>3.25.5</version>
+        </dependency>
+
+        <!-- Vert.x MongoDB 客户端（替代 MySQL + MyBatis-Plus）
+             4.5 降级后已下沉到 playmore-core（MongoClientSettings 驻留 core，
+             4.5 构造 API 必须传 settings 实例），此处经 core 传递获得，不重复声明。 -->
+
+        <!-- Vert.x Redis Client（公共缓存：token / 账号信息 / 会话注册表 / 分布式 id 等）
+             随 RedisManagerComponent + SessionRegistry 从 core 上移至 api：
+             core 只保留无状态契约与工具，不绑定任何 Vert.x 客户端实现。 -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-redis-client</artifactId>
+        </dependency>
+
+        <!-- Vert.x Micrometer Metrics 官方集成（自动采集 EventBus、HTTP、线程池等内核指标） -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-micrometer-metrics</artifactId>
+        </dependency>
+
+        <!-- Micrometer Prometheus 注册中心（支持 Prometheus 拉取指标）
+             注意：vertx-micrometer-metrics 4.5.x 编译期依赖旧包 io.micrometer.prometheus.*
+             （BackendRegistries 中 instanceof PrometheusMeterRegistry），Micrometer 1.13+ 起该包
+             已迁至 simpleclient 构件；新构件 micrometer-registry-prometheus 只含新包
+             io.micrometer.prometheusmetrics.*，运行期会 NoClassDefFoundError。 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus-simpleclient</artifactId>
+            <version>${micrometer.version}</version>
+        </dependency>
+
+        <!-- AutoService：自动生成 META-INF/services SPI 注册文件 -->
+        <dependency>
+            <groupId>com.google.auto.service</groupId>
+            <artifactId>auto-service</artifactId>
+            <version>${auto-service.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- Caffeine：AsyncLoadCache 等（Actor 活跃索引已改走 MultiLevelCache） -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+            <version>3.1.8</version>
+        </dependency>
+
+        <!-- 热更模块（optional：不向后传递，各服务打包时自行显式引入；
+             api 仅编译期可见 HotfixEngine，HotfixComponent 启动时探测引擎类存在性，
+             缺失则跳过 HotfixActor 部署，保持「未引入 hotfix 静默跳过」语义） -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>hotswap</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- [doc/50 P0] playmore_processor 的 Maven reactor 依赖边。
+             annotationProcessorPaths 只是编译器插件配置，不是依赖图节点：
+             选择性构建（-pl chat,game -am）不会把 processor 纳入 reactor，
+             javac 会转而解析本机 .m2 中的陈旧 SNAPSHOT 处理器，
+             造成「源码白名单已放行 RpcCmdEnvelope、旧处理器仍拒绝」「$$Factory 生成物缺失」等
+             组合故障（docs/refactor/50 §2.1）。
+             本依赖仅供 reactor 排序与 -am 联动构建使用：
+             - provided + optional：不进编译产物与 fat jar、不向下游传递（shade 不打入）；
+             - javac 显式配置 -processorpath 时不做 classpath 处理器自动发现，
+               不会造成处理器重复注册。
+             禁止当作普通编译依赖使用（不得 import org.playmore.processor.*）。 -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore_processor</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!--
+                覆盖父 POM 的 maven-compiler-plugin 配置：
+                加载 playmore_processor 模块中的注解处理器
+                （处理器已迁移到独立子模块，避免同模块自举鸡生蛋问题）。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                        <path>
+                            <groupId>com.google.auto.service</groupId>
+                            <artifactId>auto-service</artifactId>
+                            <version>${auto-service.version}</version>
+                        </path>
+                        <path>
+                            <groupId>org.playmore</groupId>
+                            <artifactId>playmore_processor</artifactId>
+                            <version>${project.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

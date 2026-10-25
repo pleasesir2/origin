@@ -1,0 +1,300 @@
+# ⚠️ 自动生成 — 请勿手改 cmdId；新增协议由 ProtocolIdCodeGenerator 分配
+# 段配置见 codegen/protocol-segments.yml
+version: 1
+segments:
+  login:
+    nextRq: 1105
+    entries:
+      - message: playmore.login.BeginGameRq
+        cmdId: 1101
+        kind: rq
+        constant: BEGIN_GAME_RQ
+        javaType: org.playmore.common.login.proto.BeginGameRq
+        pair: playmore.login.BeginGameRs
+      - message: playmore.login.BeginGameRs
+        cmdId: 1102
+        kind: rs
+        constant: BEGIN_GAME_RS
+        javaType: org.playmore.common.login.proto.BeginGameRs
+        pair: playmore.login.BeginGameRq
+      - message: playmore.login.RoleLoginRq
+        cmdId: 1103
+        kind: rq
+        constant: ROLE_LOGIN_RQ
+        javaType: org.playmore.common.login.proto.RoleLoginRq
+        pair: playmore.login.RoleLoginRs
+      - message: playmore.login.RoleLoginRs
+        cmdId: 1104
+        kind: rs
+        constant: ROLE_LOGIN_RS
+        javaType: org.playmore.common.login.proto.RoleLoginRs
+        pair: playmore.login.RoleLoginRq
+  chat:
+    nextRq: 6015
+    entries:
+      - message: playmore.chat.client.ChatSendRq
+        cmdId: 6001
+        kind: rq
+        constant: CHAT_SEND_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatSendRq
+        pair: playmore.chat.client.ChatSendRs
+      - message: playmore.chat.client.ChatSendRs
+        cmdId: 6002
+        kind: rs
+        constant: CHAT_SEND_RS
+        javaType: org.playmore.common.chat.client.proto.ChatSendRs
+        pair: playmore.chat.client.ChatSendRq
+      - message: playmore.chat.client.ChatHistoryRq
+        cmdId: 6003
+        kind: rq
+        constant: CHAT_HISTORY_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatHistoryRq
+        pair: playmore.chat.client.ChatHistoryRs
+      - message: playmore.chat.client.ChatHistoryRs
+        cmdId: 6004
+        kind: rs
+        constant: CHAT_HISTORY_RS
+        javaType: org.playmore.common.chat.client.proto.ChatHistoryRs
+        pair: playmore.chat.client.ChatHistoryRq
+      - message: playmore.chat.client.ChatSessionListRq
+        cmdId: 6005
+        kind: rq
+        constant: CHAT_SESSION_LIST_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatSessionListRq
+        pair: playmore.chat.client.ChatSessionListRs
+      - message: playmore.chat.client.ChatSessionListRs
+        cmdId: 6006
+        kind: rs
+        constant: CHAT_SESSION_LIST_RS
+        javaType: org.playmore.common.chat.client.proto.ChatSessionListRs
+        pair: playmore.chat.client.ChatSessionListRq
+      - message: playmore.chat.client.ChatReadRq
+        cmdId: 6007
+        kind: rq
+        constant: CHAT_READ_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatReadRq
+        pair: playmore.chat.client.ChatReadRs
+      - message: playmore.chat.client.ChatReadRs
+        cmdId: 6008
+        kind: rs
+        constant: CHAT_READ_RS
+        javaType: org.playmore.common.chat.client.proto.ChatReadRs
+        pair: playmore.chat.client.ChatReadRq
+      - message: playmore.chat.client.ChatSubscribeRq
+        cmdId: 6009
+        kind: rq
+        constant: CHAT_SUBSCRIBE_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatSubscribeRq
+        tombstone: true
+      - message: playmore.chat.client.ChatSubscribeRs
+        cmdId: 6010
+        kind: rs
+        constant: CHAT_SUBSCRIBE_RS
+        javaType: org.playmore.common.chat.client.proto.ChatSubscribeRs
+        tombstone: true
+      - message: playmore.chat.client.ChatBlockRq
+        cmdId: 6011
+        kind: rq
+        constant: CHAT_BLOCK_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatBlockRq
+        pair: playmore.chat.client.ChatBlockRs
+      - message: playmore.chat.client.ChatBlockRs
+        cmdId: 6012
+        kind: rs
+        constant: CHAT_BLOCK_RS
+        javaType: org.playmore.common.chat.client.proto.ChatBlockRs
+        pair: playmore.chat.client.ChatBlockRq
+      - message: playmore.chat.client.ChatBlockListRq
+        cmdId: 6013
+        kind: rq
+        constant: CHAT_BLOCK_LIST_RQ
+        javaType: org.playmore.common.chat.client.proto.ChatBlockListRq
+        pair: playmore.chat.client.ChatBlockListRs
+      - message: playmore.chat.client.ChatBlockListRs
+        cmdId: 6014
+        kind: rs
+        constant: CHAT_BLOCK_LIST_RS
+        javaType: org.playmore.common.chat.client.proto.ChatBlockListRs
+        pair: playmore.chat.client.ChatBlockListRq
+  chat_ntf:
+    nextNtf: 6310
+    entries:
+      - message: playmore.chat.client.ChatMsgNtf#odd-discarded
+        cmdId: 6301
+        kind: ntf
+        constant: CHAT_MSG_NTF
+        javaType: org.playmore.common.chat.client.proto.ChatMsgNtf
+        tombstone: true
+      - message: playmore.chat.client.BatchChatMsgNtf
+        cmdId: 6302
+        kind: ntf
+        constant: BATCH_CHAT_MSG_NTF
+        javaType: org.playmore.common.chat.client.proto.BatchChatMsgNtf
+      - message: playmore.chat.client.ChatHintNtf#odd-discarded
+        cmdId: 6303
+        kind: ntf
+        constant: CHAT_HINT_NTF
+        javaType: org.playmore.common.chat.client.proto.ChatHintNtf
+        tombstone: true
+      - message: playmore.chat.client.ChatMuteNtf
+        cmdId: 6304
+        kind: ntf
+        constant: CHAT_MUTE_NTF
+        javaType: org.playmore.common.chat.client.proto.ChatMuteNtf
+      - message: playmore.chat.client.ChatMsgNtf
+        cmdId: 6306
+        kind: ntf
+        constant: CHAT_MSG_NTF
+        javaType: org.playmore.common.chat.client.proto.ChatMsgNtf
+      - message: playmore.chat.client.ChatHintNtf
+        cmdId: 6308
+        kind: ntf
+        constant: CHAT_HINT_NTF
+        javaType: org.playmore.common.chat.client.proto.ChatHintNtf
+  groovy:
+    nextRq: 9003
+    entries:
+      - message: playmore.framework.GroovyExecuteRq
+        cmdId: 9001
+        kind: rq
+        constant: GROOVY_EXECUTE_RQ
+        javaType: org.playmore.common.framework.proto.GroovyExecuteRq
+        pair: playmore.framework.GroovyExecuteRs
+      - message: playmore.framework.GroovyExecuteRs
+        cmdId: 9002
+        kind: rs
+        constant: GROOVY_EXECUTE_RS
+        javaType: org.playmore.common.framework.proto.GroovyExecuteRs
+        pair: playmore.framework.GroovyExecuteRq
+  circuit:
+    nextNtf: 9106
+    entries:
+      - message: playmore.framework.CircuitStateSyncRq
+        cmdId: 9101
+        kind: rq
+        constant: CIRCUIT_STATE_SYNC_RQ
+        javaType: org.playmore.common.framework.proto.CircuitStateSyncRq
+        tombstone: true
+      - message: playmore.framework.CircuitStateSyncNtf
+        cmdId: 9102
+        kind: ntf
+        constant: CIRCUIT_STATE_SYNC_NTF
+        javaType: org.playmore.common.framework.proto.CircuitStateSyncNtf
+      - message: playmore.framework.InvalidateMuteNtf
+        cmdId: 9104
+        kind: ntf
+        constant: INVALIDATE_MUTE_NTF
+        javaType: org.playmore.common.framework.proto.InvalidateMuteNtf
+  eventbus_forward:
+    nextRq: 9203
+    entries:
+      - message: playmore.internal.EventBusForwardRq
+        cmdId: 9201
+        kind: rq
+        constant: EVENT_BUS_FORWARD_RQ
+        javaType: org.playmore.common.internal.proto.EventBusForwardRq
+  transport:
+    nextNtf: 9306
+    entries:
+      - message: playmore.framework.ClientClosingRq
+        cmdId: 9301
+        kind: rq
+        constant: CLIENT_CLOSING_RQ
+        javaType: org.playmore.common.framework.proto.ClientClosingRq
+        tombstone: true
+      - message: playmore.framework.ClientClosingNtf
+        cmdId: 9302
+        kind: ntf
+        constant: CLIENT_CLOSING_NTF
+        javaType: org.playmore.common.framework.proto.ClientClosingNtf
+      - message: playmore.framework.GatewayOfflineRq
+        cmdId: 9303
+        kind: rq
+        constant: GATEWAY_OFFLINE_RQ
+        javaType: org.playmore.common.framework.proto.GatewayOfflineRq
+        tombstone: true
+      - message: playmore.framework.GatewayOfflineNtf
+        cmdId: 9304
+        kind: ntf
+        constant: GATEWAY_OFFLINE_NTF
+        javaType: org.playmore.common.framework.proto.GatewayOfflineNtf
+  chat_rpc:
+    nextRq: 9415
+    entries:
+      - message: playmore.transport.ChatPublishRq
+        cmdId: 9401
+        kind: rq
+        constant: CHAT_PUBLISH_RQ
+        javaType: org.playmore.common.transport.proto.ChatPublishRq
+        pair: playmore.transport.ChatPublishRs
+      - message: playmore.transport.ChatPublishRs
+        cmdId: 9402
+        kind: rs
+        constant: CHAT_PUBLISH_RS
+        javaType: org.playmore.common.transport.proto.ChatPublishRs
+        pair: playmore.transport.ChatPublishRq
+      - message: playmore.transport.ChatHistoryRq
+        cmdId: 9403
+        kind: rq
+        constant: CHAT_HISTORY_RQ
+        javaType: org.playmore.common.transport.proto.ChatHistoryRq
+        pair: playmore.transport.ChatHistoryRs
+      - message: playmore.transport.ChatHistoryRs
+        cmdId: 9404
+        kind: rs
+        constant: CHAT_HISTORY_RS
+        javaType: org.playmore.common.transport.proto.ChatHistoryRs
+        pair: playmore.transport.ChatHistoryRq
+      - message: playmore.transport.ChatSessionsRq
+        cmdId: 9405
+        kind: rq
+        constant: CHAT_SESSIONS_RQ
+        javaType: org.playmore.common.transport.proto.ChatSessionsRq
+        pair: playmore.transport.ChatSessionsRs
+      - message: playmore.transport.ChatSessionsRs
+        cmdId: 9406
+        kind: rs
+        constant: CHAT_SESSIONS_RS
+        javaType: org.playmore.common.transport.proto.ChatSessionsRs
+        pair: playmore.transport.ChatSessionsRq
+      - message: playmore.transport.ChatReadRq
+        cmdId: 9407
+        kind: rq
+        constant: CHAT_READ_RQ
+        javaType: org.playmore.common.transport.proto.ChatReadRq
+        pair: playmore.transport.ChatReadRs
+      - message: playmore.transport.ChatReadRs
+        cmdId: 9408
+        kind: rs
+        constant: CHAT_READ_RS
+        javaType: org.playmore.common.transport.proto.ChatReadRs
+        pair: playmore.transport.ChatReadRq
+      - message: playmore.transport.ChatBlockRq
+        cmdId: 9409
+        kind: rq
+        constant: CHAT_BLOCK_RQ
+        javaType: org.playmore.common.transport.proto.ChatBlockRq
+        pair: playmore.transport.ChatBlockRs
+      - message: playmore.transport.ChatBlockRs
+        cmdId: 9410
+        kind: rs
+        constant: CHAT_BLOCK_RS
+        javaType: org.playmore.common.transport.proto.ChatBlockRs
+        pair: playmore.transport.ChatBlockRq
+      - message: playmore.transport.ChatBlockListRq
+        cmdId: 9411
+        kind: rq
+        constant: CHAT_BLOCK_LIST_RQ
+        javaType: org.playmore.common.transport.proto.ChatBlockListRq
+        pair: playmore.transport.ChatBlockListRs
+      - message: playmore.transport.ChatBlockListRs
+        cmdId: 9412
+        kind: rs
+        constant: CHAT_BLOCK_LIST_RS
+        javaType: org.playmore.common.transport.proto.ChatBlockListRs
+        pair: playmore.transport.ChatBlockListRq
+      - message: playmore.transport.ChatBroadcastRq
+        cmdId: 9413
+        kind: rq
+        constant: CHAT_BROADCAST_RQ
+        javaType: org.playmore.common.transport.proto.ChatBroadcastRq

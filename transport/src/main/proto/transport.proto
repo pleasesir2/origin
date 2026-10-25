@@ -1,0 +1,436 @@
+// ⚠️ 自动生成代码 — 禁止手动修改！
+// 源文件: playmore.rpc
+// 生成器: RpcCodeGenerator
+
+syntax = "proto3";
+
+package playmore.transport;
+
+import "route_scope.proto";
+import "server_type.proto";
+import "gateway_disconnect.proto";
+
+option java_package = "org.playmore.common.transport.proto";
+option java_outer_classname = "TransportProto";
+option java_multiple_files = true;
+
+// ==================== 枚举定义 ====================
+
+// 类的生效模式
+enum HotfixMode {
+  HOTFIX_MODE_UNSPECIFIED = 0;
+  RETRANSFORM = 1;  // retransform 常驻补丁（可撤销）
+  SUBCLASS = 2;  // 子类降级（不可撤销，需重启节点回退）
+  FAILED = 3;  // 失败
+}
+
+// ==================== 消息定义 ====================
+
+// 客户端连接标识
+message PbChannelId {
+  string channel_id = 1;  // 客户端连接唯一id
+  int32 gateway_server_id = 2;  // 网关服务器id
+}
+
+// RPC 路由元数据（四元组线上载体：Consumer 代理自动注入，Provider 侧可读取用于二次路由/透传）
+message RpcRouteMeta {
+  ServerType server_type = 1;  // 目标 Provider 类型（强类型枚举，必须显式指定）
+  string group = 2;  // 目标分组
+  string version = 3;  // 目标版本
+  map<string,string> tags = 4;  // 路由标签
+  string hash_key = 5;  // 一致性哈希亲和键
+  int32 target_server_id = 6;  // DIRECT 模式目标 serverId（允许为 0）
+  RouteScope scope = 7;  // 调用形式；必须显式为 ONE/DIRECT/ALL
+}
+
+// 通用 RPC 请求（统一所有服务间调用的请求结构）
+message RpcRequest {
+  int64 role_id = 1;  // 玩家id
+  int32 from_server_id = 3;  // 消息发送方服务器id
+  PbChannelId channel_id = 4;  // 客户端连接标识
+  int32 close_status = 5;  // 消息通知的关闭状态
+  int32 cmd_flag = 6;  // 协议标志
+  int32 cmd_id = 7;  // 协议id
+  int32 code = 8;  // 返回码
+  RpcRouteMeta route_meta = 10;  // 路由元数据（代理自动注入）
+  optional bytes body = 11;  // 业务消息体原始序列化字节；类型由 cmd_id 唯一决定（v2 线格式，payload 的继任者）
+  int64 account_id = 12;  // 网关可信上下文注入的账号id（CONFIRM 阶段 token 校验结果）；仅 Gateway→Game 客户端消息转发路径填充，业务侧不得采信客户端同名字段
+  reserved 2;
+  reserved "payload";
+  reserved 9;
+  reserved "trace_id";
+}
+
+// 通用 RPC 响应
+message RpcResponse {
+  int32 code = 1;  // 响应状态码
+  string message = 2;  // 错误描述
+
+  oneof result {
+    RpcRequest rpc_request = 11;  // RPC 请求回包（body = 响应业务体序列化字节，v2 线格式）
+    string text = 12;  // 字符串结果
+    int64 int_value = 13;  // 整数结果
+    bool bool_value = 14;  // 布尔结果
+  }
+  reserved 10;
+  reserved "payload";
+}
+
+// 空响应（fire-and-forget）
+message EmptyResponse {
+}
+
+// Game → Gateway 回包/推送消息
+message GatewayMessage {
+  int64 role_id = 1;
+  PbChannelId channel_id = 3;
+  int32 cmd_id = 4;
+  int32 code = 5;
+  int32 from_server_id = 6;
+  RpcRouteMeta route_meta = 10;  // 路由元数据（四元组线上载体，代理自动注入）
+  optional bytes body = 11;  // 业务消息体原始序列化字节；类型由 cmd_id 唯一决定（v2 线格式，payload 的继任者）
+  reserved 2;
+  reserved "payload";
+}
+
+// 批量 Game → Gateway 回包/推送消息
+message BatchGatewayMessage {
+  int64 role_id = 1;
+  int32 cmd_id = 3;
+  int32 from_server_id = 4;
+  repeated PbChannelId channel_list = 5;
+  RpcRouteMeta route_meta = 10;  // 路由元数据（四元组线上载体，代理自动注入）
+  optional bytes body = 11;  // 业务消息体原始序列化字节（单份 body × channelList 扇出）；类型由 cmd_id 唯一决定
+  reserved 2;
+  reserved "payload";
+}
+
+// Game → Gateway 断连控制请求（W2 慢玩家物理断连：专用控制协议，不复用普通客户端业务 cmdId）
+message GatewayDisconnectRequest {
+  int64 role_id = 1;  // 玩家id（仅作校验，禁止只按 roleId 模糊关闭）
+  PbChannelId channel_id = 2;  // 完整连接标识（精确断连目标）
+  DisconnectReason reason = 3;  // 断连原因码（枚举，禁止自由文本判断）
+  string reason_text = 4;  // 可读原因（仅用于日志/观测）
+  int64 request_id = 5;  // 请求序号（Game 侧单调递增，ACK 关联与幂等判定）
+  RpcRouteMeta route_meta = 10;  // 路由元数据（gateway_server_id DIRECT 路由，代理自动注入）
+}
+
+// Game → Gateway 断连控制响应（ACK：结果码供指标/观测使用）
+message GatewayDisconnectResponse {
+  DisconnectResult result = 1;  // 处理结果码（success/stale/not-found/close-failed）
+  string message = 2;  // 结果描述（仅用于日志/观测）
+  int64 request_id = 3;  // 回显请求序号（ACK 关联）
+}
+
+// 服务下线通知（Game/Chat 等 → Gateway：按 server_type + server_id 刷连接）
+message ServerOfflineNotice {
+  ServerType server_type = 1;  // 下线服务类型（网关按类型分发处理）
+  int32 server_id = 2;  // 下线服务实例 id（精确匹配连接归属）
+  string reason = 3;  // 下线原因（仅用于日志/观测）
+  RpcRouteMeta route_meta = 10;  // 路由元数据（ALL 广播，代理自动注入）
+}
+
+// 发送者上下文（由调用方权威填充：game 从 PlayerActor 内存；GM 自带系统身份，§5.6）
+message ChatSenderContext {
+  int64 role_id = 1;  // 玩家id
+  string name = 2;  // 发言当时的昵称快照（历史消息显示当时的名字）
+  string portrait = 3;
+  int32 frame = 4;  // 头像框
+  int32 camp = 5;
+  int32 level = 6;
+  int64 alliance_id = 7;  // 联盟频道寻址依据（权威，客户端无法伪造）
+  string alliance_tag = 8;
+  int32 zone_id = 9;  // 世界频道寻址依据（权威）
+  bool gm = 10;  // GM 标记（系统公告 / 特殊样式）
+}
+
+message ChatMsg {
+  string ck = 1;  // 频道 key
+  int64 mid = 2;  // 房间内序号（连续单调）
+  int64 sender_role_id = 3;
+  string sender_name = 4;
+  string sender_portrait = 5;
+  int32 sender_frame = 6;
+  int32 sender_camp = 7;
+  string sender_alliance_tag = 8;
+  string content = 9;
+  int32 msg_type = 10;
+  int64 chat_time = 11;
+  int32 template_id = 12;
+  string extra = 13;
+  int64 uid = 14;  // 全局唯一消息 id
+}
+
+// 私聊会话视图（会话列表）
+message ChatSession {
+  string ck = 1;  // pm:{min}-{max}
+  int64 peer_role_id = 2;
+  string peer_name = 3;  // 对方昵称快照（会话 meta，§5.6.1-b）
+  string peer_portrait = 4;
+  string last_content = 5;  // 最后一条摘要（meta.lc）
+  int64 last_msg_time = 6;
+  int64 latest_mid = 7;
+  int64 read_mid = 8;
+  int32 unread = 9;  // max(0, latest_mid - read_mid)（水位重算，D18）
+}
+
+// chat 服务的业务协议（经 RpcChatService.Call + cmdId 分发到 @CmdHandler）
+message ChatPublishRq {
+  ChatSenderContext sender = 1;
+  int32 kind = 2;  // ChannelKind（与客户端 ChatChannelKind 数值一致）
+  int64 target_id = 3;  // PRIVATE=对方 roleId；REGION=regionId
+  string content = 4;
+  int32 msg_type = 5;
+  string extra = 6;
+  string client_msg_id = 7;  // 幂等（C8）
+  bool pre_validated = 8;  // true = 调用方已做禁言/限流校验 → Lua 跳过兜底层（§7.1）
+  int32 from_server_id = 11;  // 源 game serverId（广播定向回源：非跨服频道 direct 路由）
+  repeated int32 participant_game_ids = 12;  // 跨服（CROSS）参与 game 列表（跨服业务系统提供；空则 chat 兜底广播全部 game）
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatPublishRs {
+  int32 code = 1;
+  int64 mid = 2;
+  string ck = 3;
+  int64 uid = 4;
+  int64 cd_ms = 5;  // 被限流时的冷却剩余毫秒
+  string client_msg_id = 6;  // 客户端幂等 id 回传（回执配对，回包驱动显示）
+}
+
+message ChatHistoryRq {
+  int64 role_id = 1;  // 请求方（读权限 / 已读归属）
+  int32 kind = 2;
+  int64 target_id = 3;  // PRIVATE=对方 roleId
+  int64 since_mid = 4;  // 游标（0 = 最近一页）
+  int32 limit = 5;
+  int64 before_mid = 6;  // 向前翻页游标（0 = 不启用；> 0 取 mid < beforeMid 的最近一页——Mongo 权威，评审#1）
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatHistoryRs {
+  int32 code = 1;
+  string ck = 2;
+  repeated ChatMsg msgs = 3;  // 按 mid 升序
+  bool has_more = 4;
+  int64 oldest_mid = 5;
+  int64 latest_mid = 6;
+}
+
+message ChatSessionsRq {
+  int64 role_id = 1;
+  int32 limit = 2;
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatSessionsRs {
+  int32 code = 1;
+  repeated ChatSession sessions = 2;
+}
+
+message ChatReadRq {
+  int64 role_id = 1;
+  int32 kind = 2;
+  int64 target_id = 3;
+  int64 read_mid = 4;  // 已读位点（幂等覆盖写）
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatReadRs {
+  int32 code = 1;
+  string ck = 2;
+  int32 unread = 3;
+}
+
+// 私聊黑名单操作（game 转发 / GM 直调，docs/refactor/45）
+message ChatBlockRq {
+  int64 role_id = 1;  // 黑名单归属者（blocker）—— 权威值，由 game/account 填充
+  int64 target_role_id = 2;  // 被拉黑者（op=3 时忽略）
+  int32 op = 3;  // 1=add 2=remove 3=clear
+  string target_name = 4;  // 昵称快照（展示用，服务端消毒）
+  bool by_gm = 5;  // true = GM 通道（跳过上限校验 + 审计标记）
+  string operator = 6;  // 审计：GM 账号名 / "player"
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatBlockRs {
+  int32 code = 1;  // 与客户端 code 语义一致（chat_client.proto ChatBlockRs）
+  int64 target_role_id = 2;
+  int32 op = 3;
+  int32 total = 4;
+  int32 limit = 5;
+}
+
+message ChatBlockListRq {
+  int64 role_id = 1;
+  int32 limit = 2;
+  RpcRouteMeta route_meta = 10;
+}
+
+message ChatBlockEntryView {
+  int64 role_id = 1;
+  string name = 2;
+  int64 block_time = 3;
+}
+
+message ChatBlockListRs {
+  int32 code = 1;
+  repeated ChatBlockEntryView entries = 2;
+  int32 limit = 3;
+}
+
+// chat → game：聊天广播请求（game 查本地频道索引选择性扇出，gateway 保持纯转发零业务）
+// 设计变更（用户裁决）：订阅语义收敛在 game（ck 是业务概念，不进 gateway）；
+// game 经通用 batchAsyncMessage 通道（channelList + 单份 body）direct 路由到各 gateway。
+// 传输归并（用户裁决 2026-10-18）：本消息不再是独立 gRPC 方法参数，降级为
+// RpcGameService.Cast(RpcRequest) 的 body 载荷（cmd_id = ChatRpcCmd.CHAT_BROADCAST_RQ），
+// 路由元数据上移到 RpcRequest.route_meta，game 侧经 @CmdHandler 标准分发到 ChatFanoutIndex
+message ChatBroadcastRq {
+  string ck = 1;  // 频道 key（game 本地索引过滤依据）
+  int32 cmd_id = 2;  // 下行 cmdId（6301~6304）
+  bytes body = 3;  // 已序列化下行体（game 零解码直通）
+  int64 msg_id = 4;  // 消息 uid（观测/对账）
+  int64 exclude_role = 5;  // 发送者本人跳过（回执已含，双保险去重）
+  bool broadcast_all = 6;  // true = 全部在线连接（SYSTEM 公告，不查索引）
+  int64 mid = 7;  // 频道内序号（doc/49 D1：Hint/重排按它判定缺口；老 chat 未设时 game 回退解析 body）
+  RpcRouteMeta route_meta = 10;
+}
+
+// Groovy 脚本执行请求（远程运维/诊断）
+message GroovyExecuteRequest {
+  string script_content = 1;  // 远程源码模式（非空时优先）
+  string groovy_path = 2;  // 本地脚本模式
+  string method_name = 3;  // 执行的方法名
+  string inputs = 4;  // 方法入参（空格分隔）
+  RpcRouteMeta route_meta = 10;  // 路由元数据（四元组线上载体，代理自动注入）
+}
+
+// Groovy 脚本执行响应
+message GroovyExecuteResponse {
+  int32 code = 1;  // 0=成功，非0=错误码
+  string message = 2;  // 错误描述
+  string result = 3;  // 脚本执行结果文本
+}
+
+// 热更源码单元
+message HotfixSource {
+  string fqcn = 1;  // 类全限定名
+  string source = 2;  // 完整 .java 源码
+}
+
+// 编译产物：类字节码 + jar 基线指纹
+message HotfixArtifact {
+  string fqcn = 1;  // 类全限定名（含内部类）
+  bytes bytecode = 2;  // 编译产物字节码
+  string baseline_sha256 = 3;  // 原类在 jar 中的原始字节码指纹
+  bool baseline_missing = 4;  // jar 中不存在该类（新增类）
+}
+
+// 逐类 apply 结果
+message HotfixClassResult {
+  string fqcn = 1;
+  HotfixMode mode = 2;
+  string message = 3;
+}
+
+message HotfixCompileRequest {
+  repeated HotfixSource sources = 1;  // 多源码一次原子编译（互相依赖一次解析）
+  RpcRouteMeta route_meta = 10;  // 路由元数据（代理自动注入）
+}
+
+message HotfixCompileResponse {
+  int32 code = 1;
+  string message = 2;
+  string build_id = 3;  // 编译节点 build 指纹（L1 守卫）
+  int32 server_id = 4;  // 编译节点 serverId
+  repeated HotfixArtifact artifacts = 5;
+  string diagnostics = 6;  // javac 原始诊断，编译失败时回传页面
+}
+
+message HotfixApplyRequest {
+  string patch_id = 1;
+  string expect_build_id = 2;  // 版本守卫；不一致直接拒绝
+  repeated HotfixArtifact artifacts = 3;
+  bool dry_run = 4;  // 只校验不生效（全量前预检）
+  RpcRouteMeta route_meta = 10;
+}
+
+message HotfixApplyResponse {
+  int32 code = 1;
+  string message = 2;
+  int32 server_id = 3;
+  string build_id = 4;
+  repeated HotfixClassResult results = 5;
+}
+
+message HotfixRevertRequest {
+  string patch_id = 1;
+  RpcRouteMeta route_meta = 10;
+}
+
+message HotfixQueryRequest {
+  RpcRouteMeta route_meta = 10;
+}
+
+message HotfixQueryResponse {
+  int32 code = 1;
+  int32 server_id = 2;
+  string build_id = 3;
+  repeated string active_patch_ids = 4;  // 该节点已生效的补丁 id 列表
+}
+
+// ==================== gRPC 服务定义 ====================
+
+// Gateway → Game 传输服务（Game 端作为 gRPC Server）
+service RpcGameService {
+  // Sink 侧由 AbstractRpcCommandSink 以 final 方法统一收敛到 RpcCmdRouter，禁止子类 override
+  rpc Cast(RpcRequest) returns (EmptyResponse);
+  // 转发客户端消息到游戏服（需要等待响应）
+  rpc Call(RpcRequest) returns (RpcResponse);
+  // 见 GatewayShutdownNotifier）。dispatch=none：不进 Sink，避免空实现负担
+  rpc Broadcast(RpcRequest) returns (EmptyResponse);
+}
+
+// Game → Gateway 传输服务（Gateway 端作为 gRPC Server）
+service RpcGatewayService {
+  // 异步回包（单条消息）
+  rpc AsyncMessage(GatewayMessage) returns (EmptyResponse);
+  // 批量异步回包
+  rpc BatchAsyncMessage(BatchGatewayMessage) returns (EmptyResponse);
+  // 断连控制（Game 请求 Gateway 物理关闭精确连接，异步 ACK）
+  rpc Disconnect(GatewayDisconnectRequest) returns (GatewayDisconnectResponse);
+  // fire-and-forget；首发用例 = 游戏服优雅关服，见 GameShutdownNotifier）
+  rpc NotifyServerOffline(ServerOfflineNotice) returns (EmptyResponse);
+}
+
+// Chat 传输服务（Chat 端作为 gRPC Server）
+// 统一收敛为 Cast / Call 入口，业务协议按 cmdId 经 RpcCmdRouter 分发到 @CmdHandler
+service RpcChatService {
+  // 与 RpcGameService.Cast 对称：cmdId=EVENT_BUS_FORWARD_RQ 时走 EventBusForwardHook
+  rpc Cast(RpcRequest) returns (EmptyResponse);
+  // 跨进程 EventBus 直通 / 业务 cmdId 统一入口（需要应答）
+  rpc Call(RpcRequest) returns (RpcResponse);
+}
+
+// Groovy 远程脚本执行服务（game / chat 均作为 Provider，接口 1:N 首发用例）
+// dispatch = "none"：不经过 GrpcMessageDispatcher，由 Provider 实现类异步回包
+// （futureRequestEvent 到 DoGroovyActor 执行完成后通过 observer 回包）
+service RpcGroovyService {
+  // 执行 Groovy 脚本（异步回包，支持远程源码/本地脚本双模式）
+  rpc ExecuteGroovy(GroovyExecuteRequest) returns (GroovyExecuteResponse);
+}
+
+// Java 热更服务（game / gateway / chat 均作为 Provider，接口 1:N）
+// dispatch = "none"：与 RpcGroovyService 同款，Provider 实现类异步回包
+// （futureRequestEvent 到 HotfixActor（WORKER）执行完成后回包，不占 EventLoop）
+service RpcHotfixService {
+  // 进程内编译源码（Arthas mc 原理：classpath 天然正确）
+  rpc Compile(HotfixCompileRequest) returns (HotfixCompileResponse);
+  // 应用补丁（retransform 登记表 + 结构变更子类降级）
+  rpc Apply(HotfixApplyRequest) returns (HotfixApplyResponse);
+  // 一键撤销（retransform 类恢复原始字节码）
+  rpc Revert(HotfixRevertRequest) returns (HotfixApplyResponse);
+  // 查询节点 build 指纹与已生效补丁（对账循环用）
+  rpc Query(HotfixQueryRequest) returns (HotfixQueryResponse);
+}
+

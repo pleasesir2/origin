@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package playmore.transport;
+
+option java_package = "org.playmore.common.transport.proto";
+option java_multiple_files = true;
+
+// 服务类型枚举（四元组路由的第一维，手工维护）
+// <p>
+// 全链路统一使用本枚举标识服务类型，替代松散的字符串：
+// - 服务注册：ServiceInstance.serverType（etcd key 使用枚举名小写形式）
+// - 路由消息：RpcRouteMeta.server_type 直接使用本枚举
+// - Consumer 配置：transport.consumers 的 provider/providers 字符串在加载时解析为本枚举（fail-fast）
+// <p>
+// 新增服务类型时在此追加枚举值（保持编号单调递增，勿复用已删除编号），
+// 并同步更新 ServerTypes 工具类的校验提示（如需要）。
+enum ServerType {
+  // 未指定（proto3 零值，仅作占位/缺省判断，不可用于注册或路由）
+  SERVER_TYPE_UNSPECIFIED = 0;
+  // 游戏服
+  GAME = 1;
+  // 网关服
+  GATEWAY = 2;
+  // 聊天服
+  CHAT = 3;
+  // 账号服（当前仅作 Consumer，预留）
+  ACCOUNT = 4;
+  // 排行服（预留）
+  RANK = 5;
+}

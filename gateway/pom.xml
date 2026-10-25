@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>playmore_gateway</artifactId>
+
+    <properties>
+        <maven.compiler.source>25</maven.compiler.source>
+        <maven.compiler.target>25</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore_api</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+
+        <!-- Netty epoll transport（Linux 下使用 epoll 优化网络性能） -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport-native-epoll</artifactId>
+            <version>4.1.118.Final</version>
+            <classifier>linux-x86_64</classifier>
+        </dependency>
+        <!-- 热更模块：通过 Self-Extracting Agent 方式加载，无需单独部署 hotswap.jar -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>hotswap</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+
+        <!-- [doc/50 P0] playmore_processor 的 Maven reactor 依赖边。
+             annotationProcessorPaths 只是编译器插件配置，不是依赖图节点：
+             选择性构建（-pl xxx -am）不会把 processor 纳入 reactor，
+             javac 会转而解析本机 .m2 中的陈旧 SNAPSHOT 处理器（docs/refactor/50 §2.1）。
+             provided + optional：不进 fat jar、不传递；javac 显式 -processorpath 下无 classpath
+             自动发现，不会造成处理器重复注册。禁止当作普通编译依赖 import。 -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore_processor</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>playmore_gateway</finalName>
+        <plugins>
+            <!--
+                覆盖父 POM 的 annotationProcessorPaths：
+                除 lombok 外，额外加载 playmore_processor 中的编译期注解处理器
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                        <path>
+                            <groupId>org.playmore</groupId>
+                            <artifactId>playmore_processor</artifactId>
+                            <version>${project.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <!-- 使用 maven-shade-plugin 替代 spring-boot-maven-plugin 打包 fat jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>org.playmore.gateway.GatewayBootstrap</mainClass>
+                                    <manifestEntries>
+                                        <Git-Commit>${git.commit.id.abbrev}</Git-Commit>
+                                        <Build-Time>${git.build.time}</Build-Time>
+                                    </manifestEntries>
+                                </transformer>
+                                <!-- 合并 SPI 服务声明 -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

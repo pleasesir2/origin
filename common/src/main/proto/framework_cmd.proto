@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package playmore.framework;
+
+option java_package = "org.playmore.common.framework.proto";
+option java_outer_classname = "FrameworkCmdProto";
+option java_multiple_files = true;
+
+// ============================================================
+// 框架控制面协议（audience=internal）
+// ------------------------------------------------------------
+// 与客户端业务协议分开：日后 proto 外链时，客户端可只取 audience=client 的段；
+// 本文件仍进 protocol-catalog.json，供服务端 / 联调使用。
+//
+// cmdId 由 ProtocolIdCodeGenerator 分配，见 codegen/protocol-id-registry.yml。
+// 空 message 仅占 cmdId；线格式可能仍走 RpcRequest 其它字段或自定义 codec。
+// ============================================================
+
+// ==================== Groovy 远程脚本（9001~9100） ====================
+
+// 远程执行 Groovy 脚本请求（cmdId = GroovyCmd.GROOVY_EXECUTE_RQ）
+message GroovyExecuteRq {
+  // 脚本正文（占位字段；实际调度仍可走既有 gRPC GroovyExecuteRequest）
+  string script = 1;
+}
+
+// 远程执行 Groovy 脚本响应
+message GroovyExecuteRs {
+  int32 code = 1;
+  string result = 2;
+}
+
+// ==================== 熔断 / 缓存失效控制面（9101~9200） ====================
+
+// 熔断状态同步推送（account → 全部 game；fire-and-forget）
+// last_trip_millis 充当逻辑时钟，接收方按 newest-wins 幂等应用（见 CircuitBreaker.syncFrom）。
+message CircuitStateSyncNtf {
+  string level = 1;            // 过载等级名（NORMAL / DEGRADED / CRITICAL，对应 api 模块 OverloadLevel）
+  string reason = 2;           // 最近一次翻转原因（可空）
+  int64 last_trip_millis = 3;  // 最近一次翻转时间（毫秒，0 表示从未翻转）
+  string source = 4;           // 本次广播触发源（gm-trip / gm-reset / periodic 等，仅用于日志观测）
+}
+
+// 禁言缓存失效推送（account → game；GM 禁言/解禁后 fire-and-forget，
+// game 侧 MuteChatHandler 收到后失效本地 ChatGuard 内存缓存，Mongo/Redis 已在 account 侧先行更新）
+message InvalidateMuteNtf {
+  int64 role_id = 1;  // 被操作的玩家
+  string op = 2;  // 操作类型（mute/unmute，观测/日志用）
+}
+
+// ==================== 传输控制面（9301~9400） ====================
+
+// 客户端断开连接（gateway → game，由 closeStatus 归一化而来；无业务 payload）
+message ClientClosingNtf {
+}
+
+// 网关下线广播（gateway → game，由 closeStatus 归一化而来；无业务 payload）
+message GatewayOfflineNtf {
+}

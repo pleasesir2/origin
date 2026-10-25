@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>hotswap</artifactId>
+
+    <properties>
+        <maven.compiler.source>25</maven.compiler.source>
+        <maven.compiler.target>25</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <javassist.version>3.30.2-GA</javassist.version>
+        <guava.version>33.4.8-jre</guava.version>
+    </properties>
+
+    <dependencies>
+        <!-- hotfix → core 单向，禁止 import org.playmore.common.transport.* / org.playmore.api.* -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.javassist</groupId>
+            <artifactId>javassist</artifactId>
+            <version>${javassist.version}</version>
+        </dependency>
+        <!-- https://mvnrepository.com/artifact/com.google.guava/guava -->
+        <dependency>
+            <groupId>com.google.guava</groupId>
+            <artifactId>guava</artifactId>
+            <version>${guava.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!--
+              依赖层上锁：与 HotfixModuleArchTest（import 层）互补。
+              hotfix 由热更类加载器加载，一旦拉进 transport/api 就会把 gRPC/etcd/OTel
+              整条重型链带入热更 classpath，破坏热更隔离性。
+              规则出处：AGENTS.md「上锁规则」。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-hotfix-core-only</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>org.playmore:playmore-transport</exclude>
+                                        <exclude>org.playmore:playmore_api</exclude>
+                                        <exclude>io.grpc:*</exclude>
+                                        <exclude>io.vertx:vertx-grpc-*</exclude>
+                                        <exclude>io.vertx:vertx-grpcio-*</exclude>
+                                        <exclude>io.etcd:*</exclude>
+                                        <exclude>io.opentelemetry:*</exclude>
+                                        <exclude>io.opentelemetry.semconv:*</exclude>
+                                    </excludes>
+                                    <message>
+                                        hotfix 只允许单向依赖 playmore-core；
+                                        引入 transport/api 或 gRPC/etcd/OTel 会破坏热更隔离性（见 AGENTS.md 上锁规则）。
+                                    </message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

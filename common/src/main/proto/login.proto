@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package playmore.login;
+
+option java_package = "org.playmore.common.login.proto";
+option java_outer_classname = "LoginProto";
+option java_multiple_files = true;
+
+// ============================================================
+// 登录流程客户端协议（Rq / Rs）
+// ------------------------------------------------------------
+// 设计约定：
+//   - 命名统一 Rq / Rs 后缀（ProtocolIdCodeGenerator 据此分配 cmdId 并生成 LoginCmd）
+//   - cmdId 不写在注释里，见 codegen/protocol-id-registry.yml 与 docs/protocol-catalog.json
+//   - 字段编号一旦发布不可修改
+//   - 客户端先与「账号服」HTTP 通讯拿到 accountId + token
+//   - 再连接网关（token 用于 AES 握手 + Redis 身份校验）
+//   - begingame：校验 token + 区服创角 + 生成 playerId + 部署 PlayerActor
+//   - rolelogin：确认/触发 PlayerActor 登录后逻辑
+// ============================================================
+
+// ==================== begingame ====================
+
+// 开始游戏请求（客户端 → Gateway → Game.LoginActor）
+message BeginGameRq {
+    // 账号服下发的账号唯一 id
+    int64  account_id = 1;
+    // 账号服下发的 token（与网关握手 token 一致，游戏服二次校验）
+    string token      = 2;
+    // 目标区服 id（玩家要进入的区服）
+    int32  zone_id    = 3;
+    // 客户端版本号（可选，用于版本校验）
+    string client_version = 4;
+}
+
+// 开始游戏响应（Game → Gateway → 客户端）
+message BeginGameRs {
+    // 结果码（0=成功，其余见 GameError）
+    int32  code        = 1;
+    // 玩家 id（playerId，高位包含 zoneId）
+    int64  role_id     = 2;
+    // 是否新创建的角色
+    bool   new_role    = 3;
+    // 区服 id
+    int32  zone_id     = 4;
+}
+
+// ==================== rolelogin ====================
+
+// 角色登录请求（确认 PlayerActor 在线并触发登录后逻辑）
+message RoleLoginRq {
+    // 玩家 id（begingame 返回的 role_id）
+    int64  role_id     = 1;
+    // 是否断线重连
+    bool   reconnect   = 2;
+}
+
+// 角色登录响应
+message RoleLoginRs {
+    // 结果码（0=成功）
+    int32  code        = 1;
+    // 玩家 id
+    int64  role_id     = 2;
+    // 服务器时间戳（毫秒，用于客户端校时）
+    int64  server_time = 3;
+}

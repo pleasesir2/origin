@@ -1,0 +1,7 @@
+Manifest-Version: 1.0
+Created-By: Maven JAR Plugin 3.4.1
+Build-Jdk-Spec: 25
+Main-Class: org.playmore.gateway.GatewayBootstrap
+Build-Time: 20260816191406
+Git-Commit: 740b596
+

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>suspension-bootstrap</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+    <description>
+        虚拟线程挂起检测 - Bootstrap 层。
+        本模块类会被 suspension-agent 通过 appendToBootstrapClassLoaderSearch 追加到
+        Bootstrap ClassLoader，使被插桩的 java.lang.VirtualThread 可以直接回调。
+        约束：
+        - 只允许依赖 java.base，禁止任何第三方依赖；
+        - 禁止日志、IO、反射、对象分配热路径；
+        - 本模块类同时被业务侧（suspension-runtime）以普通 classpath 方式使用，
+          双亲委派保证 Agent 加载后全进程只有 Bootstrap 一份静态状态。
+    </description>
+
+    <dependencies>
+        <!-- 零依赖：仅 java.base -->
+    </dependencies>
+</project>

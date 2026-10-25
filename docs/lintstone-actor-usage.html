@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lintstone Actor 用法</title>
+  <style>
+    :root {
+      --bg: #f4f1ea;
+      --paper: #fffcf7;
+      --ink: #1c1915;
+      --muted: #5c564c;
+      --line: #e4dccf;
+      --accent: #8a3d12;
+      --code-bg: #221f1b;
+      --code-ink: #f3ecdf;
+      --note: #f3ead4;
+      --warn: #f6e4d4;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 16px/1.65 "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    }
+    header {
+      background: #1c1915;
+      color: #f4f1ea;
+      padding: 36px 24px 28px;
+    }
+    header .wrap, main { max-width: 920px; margin: 0 auto; }
+    header h1 { margin: 0 0 8px; font-size: 28px; font-weight: 650; letter-spacing: -0.02em; }
+    header p { margin: 0; color: #d9d0c3; max-width: 68ch; }
+    main { padding: 28px 24px 72px; }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      margin: 0 0 28px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--line);
+    }
+    nav a { color: var(--accent); text-decoration: none; font-size: 14px; }
+    nav a:hover { text-decoration: underline; }
+    h2 { margin: 36px 0 10px; font-size: 22px; letter-spacing: -0.02em; }
+    h3 { margin: 22px 0 8px; font-size: 17px; }
+    p, li { max-width: 78ch; }
+    .lead { font-size: 17px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--paper);
+      margin: 12px 0 8px;
+      font-size: 14.5px;
+    }
+    th, td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    th { background: #efe8dc; font-weight: 650; }
+    code, pre { font-family: Consolas, "Sarasa Mono SC", monospace; }
+    p code, li code, td code {
+      background: #efe8dc;
+      padding: 1px 5px;
+      border-radius: 3px;
+      font-size: 0.92em;
+    }
+    pre {
+      background: var(--code-bg);
+      color: var(--code-ink);
+      padding: 14px 16px;
+      overflow: auto;
+      border-radius: 6px;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+    pre code { background: transparent; padding: 0; color: inherit; }
+    .note, .warn {
+      background: var(--note);
+      border-left: 3px solid #a67c2d;
+      padding: 10px 14px;
+      margin: 12px 0;
+    }
+    .warn { background: var(--warn); border-left-color: var(--accent); }
+    .card {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 4px 16px 12px;
+      margin: 12px 0;
+    }
+    footer { color: var(--muted); font-size: 13px; margin-top: 36px; }
+  </style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Lintstone 的 Actor 怎么用</h1>
+    <p>依据 <a href="https://github.com/paxel/lintstone" style="color:#f0d7c4">paxel/lintstone</a> master 的公开 API 与实现。坐标 README 写的是 <code style="color:#f4f1ea">io.github.paxel:lintstone-actor-system:2.0.1</code>，仓库 pom 为 <code style="color:#f4f1ea">2.1.0-SNAPSHOT</code>。单进程、Java 21 虚拟线程。多套 <code style="color:#f4f1ea">LintStoneSystem</code> 可以并存，彼此不通信。</p>
+  </div>
+</header>
+<main>
+  <nav>
+    <a href="#roles">四个入口</a>
+    <a href="#define">定义 Actor</a>
+    <a href="#outside">系统外发送</a>
+    <a href="#inside">Actor 内部</a>
+    <a href="#many">多 Actor</a>
+    <a href="#settings">错误与队列</a>
+    <a href="#life">生命周期</a>
+    <a href="#traps">容易踩的点</a>
+  </nav>
+
+  <p class="lead">Actor 是一个带邮箱的对象。外面拿到的是按名字寻址的 <code>LintStoneActorAccessor</code>。里面处理消息时拿到的是 <code>LintStoneMessageEventContext</code>。同一个 Actor 同时只处理一条消息，实例字段可以当普通可变状态用。</p>
+
+  <h2 id="roles">四个入口</h2>
+  <table>
+    <thead>
+      <tr><th>谁</th><th>干什么</th><th>典型调用</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>LintStoneSystem</code></td><td>创建、按名查找、注销、关闭</td><td><code>registerActor</code> / <code>getActor</code> / <code>shutDown*</code></td></tr>
+      <tr><td><code>LintStoneActor</code></td><td>启动时登记消息分发树，只调用一次</td><td><code>newMessageEvent</code></td></tr>
+      <tr><td><code>LintStoneActorAccessor</code></td><td>系统外，或保存下来的句柄</td><td><code>tell</code> / <code>ask</code> / <code>tellWithBackPressure</code></td></tr>
+      <tr><td><code>LintStoneMessageEventContext</code></td><td>正在处理某条消息时</td><td><code>reply</code> / <code>tell</code> / <code>ask</code> / <code>registerActor</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2 id="define">定义 Actor</h2>
+  <p><code>newMessageEvent</code> 在注册时执行一次，用来登记 <code>inCase</code> / <code>otherwise</code>。之后每条消息走这棵静态树，不会再次进入 <code>newMessageEvent</code>。第一个类型匹配成功就停止，后面的分支不跑。<code>isInstance</code> 认子类，更具体的类型要写在前面。<code>otherwise</code> 返回 void，必须放在链尾。</p>
+  <pre><code>public final class Calculator implements LintStoneActor {
+    private int total;
+
+    @Override
+    public void newMessageEvent(LintStoneMessageEventContext mec) {
+        mec.inCase(Add.class, (add, ctx) -> {
+            total += add.a() + add.b();
+            ctx.reply(total);
+        }).inCase(String.class, (text, ctx) -> {
+            ctx.tell("logger", text);
+        }).otherwise((msg, ctx) -> {
+            System.out.println("unknown " + msg.getClass().getName());
+        });
+    }
+}
+
+LintStoneSystem system = LintStoneSystemFactory.create();
+LintStoneActorAccessor calc = system.registerActor(
+        "calc", Calculator::new, ActorSettings.DEFAULT);</code></pre>
+  <div class="note">也可以写成 lambda：<code>() -&gt; mec -&gt; mec.otherwise((msg, ctx) -&gt; ...)</code>。<code>LintStoneActor</code> 是函数式接口。不要保存 <code>mec</code>。句柄可以留着，Actor 注销后句柄失效。</div>
+  <div class="warn">写在 <code>newMessageEvent</code> 方法体里、不在 <code>inCase</code> lambda 里的 <code>tell</code> / <code>registerActor</code> 会在创建时立刻执行一次。分发逻辑只放进 lambda。</div>
+
+  <h2 id="outside">系统外怎么发</h2>
+  <p>系统外的句柄没有发送者。对方 <code>reply</code> 时，如果这条消息不是 <code>ask</code>，会抛 <code>NoSenderException</code>。处理失败也不会把 <code>LintStoneFailedMessage</code> 投回系统外，只走该 Actor 的 <code>ErrorHandler</code>。</p>
+
+  <div class="card">
+    <h3>tell：发出去就返回</h3>
+    <pre><code>calc.tell(new Add(5, 10));
+calc.tell("ping");</code></pre>
+    <p>消息是任意对象，框架不检查是否不可变。约定由发送方保证投递后不再改它。</p>
+  </div>
+
+  <div class="card">
+    <h3>tellWithBackPressure：队列超过阈值就堵住调用线程</h3>
+    <pre><code>calc.tellWithBackPressure(batch, 1000);</code></pre>
+    <p>当前排队数 ≥ <code>blockThreshold</code> 时，调用线程阻塞，直到被消费或 Actor 进入关闭。别的生产者仍可继续往同一邮箱塞消息，这次调用可能一直堵着。阈值必须 &gt; 0。</p>
+  </div>
+
+  <div class="card">
+    <h3>ask：要一个回复</h3>
+    <p>两种形态。Future 在被问的那个 Actor 的线程里完成，系统外的线程可以 <code>get</code>。</p>
+    <pre><code>CompletableFuture&lt;Integer&gt; future = calc.ask(new Add(5, 10));
+Integer sum = future.get(1, TimeUnit.SECONDS);
+
+calc.ask(new Add(1, 2), mec -> mec.inCase(Integer.class, (n, ctx) -> {
+    System.out.println(n);
+}));</code></pre>
+    <p>Actor 里用 <code>ctx.reply(值)</code> 完成这次 ask。<code>ReplyHandler</code> 里可以再 <code>inCase</code>，不能对这条回复再 <code>reply</code>。回复处理跑在被问 Actor 的邮箱上，不跑在调用线程上。</p>
+  </div>
+
+  <div class="card">
+    <h3>按名字再取一次句柄</h3>
+    <pre><code>LintStoneActorAccessor again = system.getActor("calc");
+if (again.exists()) {
+    again.tell("still-here");
+}</code></pre>
+    <p><code>getActor</code> 对不存在的名字也返回句柄。<code>exists()</code> 只说明这一瞬间还在。名字被注销后，下一次 <code>tell</code> 抛 <code>UnregisteredRecipientException</code>。接口注释建议：会中途注销时，不要依赖 <code>exists()</code>，直接发并接这个异常。</p>
+  </div>
+
+  <h2 id="inside">Actor 内部怎么用</h2>
+  <p>下面这些方法都在 <code>inCase</code> 的 lambda 里，通过当次的 <code>ctx</code> 调用。内部 <code>tell</code> / <code>ask</code> 会带上自己作为发送者。</p>
+
+  <div class="card">
+    <h3>reply：应答当前消息</h3>
+    <pre><code>mec.inCase(Add.class, (add, ctx) -> ctx.reply(add.a() + add.b()));</code></pre>
+    <p>当前消息来自另一个 Actor 时，回复进入对方邮箱，稍后再处理，不会插进对方正在跑的那条消息中间。当前消息来自系统外的 <code>ask</code> 时，回复用来完成那个 Future 或 <code>ReplyHandler</code>。没有发送者就抛 <code>NoSenderException</code>。</p>
+  </div>
+
+  <div class="card">
+    <h3>tell：按名字发给别人，或延迟发出</h3>
+    <pre><code>ctx.tell("logger", text);
+ctx.tell("logger", text, Duration.ofSeconds(5));</code></pre>
+    <p>延迟消息由系统里单独一条虚拟线程调度，到点再入队。目标此刻必须已经注册，否则立刻抛 <code>UnregisteredRecipientException</code>，不会等到延迟结束再找。</p>
+  </div>
+
+  <div class="card">
+    <h3>ask：问另一个 Actor，回复回到自己的邮箱</h3>
+    <pre><code>ctx.ask("dict", word, replyCtx -> replyCtx.inCase(String.class, (meaning, ignored) -> {
+    this.lastMeaning = meaning;
+}));
+
+CompletableFuture&lt;String&gt; pending = ctx.ask("dict", word);</code></pre>
+    <p>带 <code>ReplyHandler</code> 的形式是正常用法：当前消息处理结束并返回，回复作为稍后的一封邮件，仍在本 Actor 上串行执行，字段不用加锁。</p>
+    <div class="warn">不要在本 Actor 的消息处理里对 <code>ctx.ask(...)</code> 返回的 Future 调用 <code>get()</code>。回复要排进自己的邮箱才能完成这个 Future，而邮箱正被当前这次处理占着，会一直等下去。系统外的线程 <code>get()</code> 没有这个问题。</div>
+  </div>
+
+  <div class="card">
+    <h3>运行中创建、查找、注销</h3>
+    <pre><code>LintStoneActorAccessor child = ctx.registerActor(
+        "child-" + id, ChildActor::new, ActorSettings.DEFAULT);
+child.tell("wake");
+
+LintStoneActorAccessor named = ctx.getActor("logger");
+
+ctx.unregister("child-" + id);
+ctx.unregister();</code></pre>
+    <p><code>registerActor</code> 还有一个带 <code>initMessage</code> 的重载，对象会作为该 Actor 的第一封邮件，发送者为空。<code>unregister()</code> 卸掉自己；同名的另一个重载卸掉指定名字。队列里已经在的邮件还会处理完，之后新邮件失败。</p>
+  </div>
+
+  <h2 id="many">多 Actor 协作</h2>
+  <p>每个系统一份全局名字表。管道是「注册多个名字，用 <code>tell</code> / <code>ask</code> 把消息传下去」。仓库测试里的分发器就是这个形状：外部把文本 <code>tell</code> 给 <code>dist</code>，<code>dist</code> 再 <code>ask</code> <code>wordCount</code>、<code>charCount</code>、<code>sorter</code>，最后用 <code>EndMessage</code> 收口。</p>
+  <pre><code>system.registerActor("dist", Distributor::new, ActorSettings.DEFAULT);
+system.registerActor("wordCount", WordCount::new, ActorSettings.DEFAULT);
+system.registerActor("charCount", CharCount::new, ActorSettings.DEFAULT);
+
+for (String line : lines) {
+    system.getActor("dist").tell(line);
+}
+system.getActor("dist").ask(new EndMessage(), reply ->
+        reply.inCase(String.class, (summary, ignored) -> done.complete(summary)));</code></pre>
+  <p>Map-Reduce 示例是同一用法的批量版：预先注册 <code>mapper-0</code> … 和 <code>aggregator</code>，主线程轮询 <code>tell</code> 每一行，需要限速时用 <code>tellWithBackPressure</code>。</p>
+  <p>同名再注册不会新建，也不会再跑工厂和 <code>initMessage</code>，直接返回已有 Actor 的句柄。</p>
+
+  <h2 id="settings">错误与队列</h2>
+  <pre><code>ActorSettings settings = ActorSettings.create()
+        .setQueueLimit(1000)
+        .setErrorHandler((error, description, cause) -> {
+            if (error == LintStoneError.MESSAGE_PROCESSING_FAILED) {
+                return ErrorHandlerDecision.CONTINUE;
+            }
+            return ErrorHandlerDecision.ABORT;
+        })
+        .build();</code></pre>
+  <table>
+    <thead>
+      <tr><th>设置</th><th>行为</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ActorSettings.DEFAULT</code></td><td>队列不限长。<code>ErrorHandler</code> 默认 <code>CONTINUE</code>。</td></tr>
+      <tr><td><code>setQueueLimit(n)</code></td><td><code>n &gt; 0</code> 时，普通 <code>tell</code> 也会在队列达到 n 时阻塞调用方。<code>0</code> 表示不限。</td></tr>
+      <tr><td><code>CONTINUE</code></td><td>这条消息失败后继续处理后面的邮件。</td></tr>
+      <tr><td><code>ABORT</code></td><td>清空剩余队列并停掉这个 Actor 的处理循环。</td></tr>
+    </tbody>
+  </table>
+  <p><code>LintStoneError</code> 三类：<code>MESSAGE_PROCESSING_FAILED</code>、<code>REPLY_PROCESSING_FAILED</code>、<code>UNEXPECTED_ERROR</code>。Actor 之间发信时，处理方抛异常，发送方会收到一封 <code>LintStoneFailedMessage</code>（原消息、异常、对方名字）。接收方如果关心失败，要自己 <code>inCase(LintStoneFailedMessage.class, ...)</code>。</p>
+  <pre><code>int queued = calc.getQueuedMessagesAndReplies();
+long seen = calc.getProcessedMessages();
+long replies = calc.getProcessedReplies();</code></pre>
+
+  <h2 id="life">生命周期</h2>
+  <table>
+    <thead>
+      <tr><th>调用</th><th>实际行为</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>registerActor(name, factory, settings, initMessage)</code></td><td>先跑 <code>newMessageEvent</code> 登记分发树，再把 <code>initMessage</code> 作为第一封邮件入队（发送者为空），然后名字才对外可见。</td></tr>
+      <tr><td><code>unregisterActor(name)</code></td><td>名字摘掉。已入队的继续处理。之后的发送失败。返回是否真的摘掉了一个。</td></tr>
+      <tr><td><code>shutDown()</code></td><td>让各 Actor 处理完已入队邮件后停止，方法马上返回。实现里一旦开始收尾，新的 <code>add</code> 会被丢掉。</td></tr>
+      <tr><td><code>shutDownAndWait()</code> / <code>shutDownAndWait(timeout)</code></td><td>同样是处理完队列再停，并等到执行器结束。<code>timeout</code> 版本用秒比较，返回是否在时限内停完。</td></tr>
+      <tr><td><code>shutDownNow()</code></td><td>立刻停，未处理邮件丢掉，不再接收新邮件。</td></tr>
+    </tbody>
+  </table>
+  <div class="note"><code>shutDownAndWait</code> 的 Javadoc 写着关闭过程中仍接收新邮件。入队实现在 <code>endGracefully</code> 置位后直接返回，新邮件不会进队列。以源码为准。</div>
+
+  <h2 id="traps">容易踩的点</h2>
+  <table>
+    <thead>
+      <tr><th>做法</th><th>结果</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>在 Actor 里 <code>future.get()</code> 等自己发出的 <code>ask</code></td><td>死锁。回复要回到自己的邮箱，邮箱被这次处理占着。</td></tr>
+      <tr><td>对系统外 <code>tell</code> 进来的消息 <code>reply</code></td><td><code>NoSenderException</code>。系统外要用 <code>ask</code> 才会有人接回复。</td></tr>
+      <tr><td><code>initMessage</code> 的处理函数里 <code>reply</code></td><td>同样没有发送者。</td></tr>
+      <tr><td>同名 <code>registerActor</code></td><td>静默返回旧 Actor，工厂不调用。</td></tr>
+      <tr><td>延迟 <code>tell</code> 时目标还不存在</td><td>调用当时就抛，不会延后重试。</td></tr>
+      <tr><td>父类型 <code>inCase</code> 写在子类型前面</td><td>子类消息被父类型分支吃掉。</td></tr>
+      <tr><td>把 <code>mec</code> 存进字段，下次消息再用</td><td>上下文会被下一条消息复用，不能留。</td></tr>
+      <tr><td>两套 <code>LintStoneSystem</code> 之间 <code>tell</code> 名字</td><td>找不到。系统之间不共享名字表。</td></tr>
+      <tr><td>队列设了上限时调用线程被中断</td><td>实现会退回一次非阻塞 <code>add</code>，背压可能没生效。</td></tr>
+    </tbody>
+  </table>
+
+  <footer>
+    页面只描述用法，不比较其他框架。材料来自该仓库的 <code>LintStoneSystem</code>、<code>LintStoneActorAccessor</code>、<code>LintStoneMessageEventContext</code>、<code>Actor</code>、<code>MessageContext</code>、<code>SequentialProcessorImpl</code>，以及 <code>ExternalAskTest</code> / <code>InternalAskTest</code>。
+  </footer>
+</main>
+</body>
+</html>

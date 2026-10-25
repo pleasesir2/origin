@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package playmore.transport;
+
+option java_package = "org.playmore.common.transport.proto";
+option java_multiple_files = true;
+
+// ==================== 断连控制枚举（手工维护） ====================
+
+// 断连原因码（Game → Gateway 断连请求携带，禁止自由文本判断）
+// <p>
+// GatewayDisconnectRequest.reason 使用本枚举标识断连原因，
+// reason_text 仅用于日志/观测，不作为逻辑分支判断依据。
+// <p>
+// 新增原因码时保持编号单调递增，勿复用已删除编号。
+enum DisconnectReason {
+  // 未指定（proto3 零值占位，正常业务不应使用）
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  // 慢玩家踢出（W2 场景：玩家响应超时，Game 主动断连）
+  DISCONNECT_REASON_SLOW_PLAYER = 1;
+  // 认证不一致踢出（BeginGame 客户端 accountId 与网关可信确认态不匹配，疑似冒充）
+  DISCONNECT_REASON_AUTH_MISMATCH = 2;
+  // 顶号踢出（同账号/角色在新连接完成登录，旧连接实时撤销）
+  DISCONNECT_REASON_DUPLICATE_LOGIN = 3;
+}
+
+// 断连处理结果码（Gateway → Game ACK 响应携带，供指标/观测使用）
+// <p>
+// GatewayDisconnectResponse.result 使用本枚举标识处理结果：
+// - SUCCESS：连接已成功关闭
+// - STALE：请求已过期（如 requestId 已被处理过，幂等判定）
+// - NOT_FOUND：连接未找到（已断开或从未建立）
+// - CLOSE_FAILED：关闭操作失败（底层 IO 异常等）
+enum DisconnectResult {
+  // 未指定（proto3 零值占位，正常业务不应使用）
+  DISCONNECT_RESULT_UNSPECIFIED = 0;
+  // 成功：连接已正常关闭
+  DISCONNECT_RESULT_SUCCESS = 1;
+  // 过期：请求已过期或重复（幂等判定，requestId 已处理）
+  DISCONNECT_RESULT_STALE = 2;
+  // 未找到：目标连接不存在（已断开或 channel_id 不匹配）
+  DISCONNECT_RESULT_NOT_FOUND = 3;
+  // 关闭失败：底层 IO 异常或操作超时
+  DISCONNECT_RESULT_CLOSE_FAILED = 4;
+}

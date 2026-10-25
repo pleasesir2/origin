@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+"http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.system.mapper.GmHotfixPatchMapper">
+
+    <resultMap type="GmHotfixPatch" id="GmHotfixPatchResult">
+        <result property="id"           column="id"            />
+        <result property="patchId"      column="patch_id"      />
+        <result property="title"        column="title"         />
+        <result property="serverType"   column="server_type"   />
+        <result property="status"       column="status"        />
+        <result property="classCount"   column="class_count"   />
+        <result property="buildId"      column="build_id"      />
+        <result property="baselineOk"   column="baseline_ok"   />
+        <result property="createBy"     column="create_by"     />
+        <result property="createTime"   column="create_time"   />
+        <result property="confirmBy"    column="confirm_by"    />
+        <result property="confirmTime"  column="confirm_time"  />
+        <result property="revertBy"     column="revert_by"     />
+        <result property="revertTime"   column="revert_time"   />
+        <result property="remark"       column="remark"        />
+    </resultMap>
+
+    <sql id="selectPatchVo">
+        select id, patch_id, title, server_type, status, class_count, build_id, baseline_ok,
+               create_by, create_time, confirm_by, confirm_time, revert_by, revert_time, remark
+        from gm_hotfix_patch
+    </sql>
+
+    <select id="selectPatchByPatchId" parameterType="String" resultMap="GmHotfixPatchResult">
+        <include refid="selectPatchVo"/>
+        where patch_id = #{patchId}
+    </select>
+
+    <select id="selectPatchList" parameterType="GmHotfixPatch" resultMap="GmHotfixPatchResult">
+        <include refid="selectPatchVo"/>
+        <where>
+            <if test="serverType != null and serverType != ''">
+                AND server_type = #{serverType}
+            </if>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+            <if test="patchId != null and patchId != ''">
+                AND patch_id = #{patchId}
+            </if>
+        </where>
+        order by create_time desc
+    </select>
+
+    <insert id="insertPatch" parameterType="GmHotfixPatch">
+        insert into gm_hotfix_patch (
+            patch_id, title, server_type, status, class_count, build_id, baseline_ok,
+            create_by, create_time, remark
+        ) values (
+            #{patchId}, #{title}, #{serverType}, #{status}, #{classCount}, #{buildId}, #{baselineOk},
+            #{createBy}, #{createTime}, #{remark}
+        )
+    </insert>
+
+    <update id="updatePatch" parameterType="GmHotfixPatch">
+        update gm_hotfix_patch
+        <set>
+            <if test="title != null">title = #{title},</if>
+            <if test="status != null and status != ''">status = #{status},</if>
+            <if test="buildId != null">build_id = #{buildId},</if>
+            <if test="baselineOk != null and baselineOk != ''">baseline_ok = #{baselineOk},</if>
+            <if test="confirmBy != null">confirm_by = #{confirmBy},</if>
+            <if test="confirmTime != null">confirm_time = #{confirmTime},</if>
+            <if test="revertBy != null">revert_by = #{revertBy},</if>
+            <if test="revertTime != null">revert_time = #{revertTime},</if>
+            <if test="remark != null">remark = #{remark},</if>
+        </set>
+        where patch_id = #{patchId}
+    </update>
+</mapper>

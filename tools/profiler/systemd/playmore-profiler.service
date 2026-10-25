@@ -1,0 +1,52 @@
+# =============================================================================
+# PlayMore 火焰图自动采集守护进程 —— systemd 服务单元
+#
+#   安装：
+#     sudo cp playmore-profiler.service /etc/systemd/system/
+#     # 按实际情况修改下方三处路径（WorkingDirectory / ExecStart）与 User/Group
+#     sudo systemctl daemon-reload
+#     sudo systemctl enable --now playmore-profiler
+#
+#   查看日志：
+#     journalctl -u playmore-profiler -f
+#     # 或看守护进程自带日志：<ProfilerHome>/logs/daemon.log
+#
+#   说明：
+#     - 本服务在机器启动后自动拉起，轮询发现目标 Java 进程即开始定时采样。
+#     - 若希望“游戏服启动后才拉起”，把下方 After 改成你的游戏服 unit，例如：
+#         After=network.target playmore-game.service
+#         Requires=playmore-game.service
+#       （需你已为游戏服配置 systemd unit）
+# =============================================================================
+[Unit]
+Description=PlayMore async-profiler Flamegraph Daemon
+Documentation=https://github.com/async-profiler/async-profiler
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+
+# 目标 Java 用户（需与运行游戏服的用户一致，jps/async-profiler 才能附加）
+User=playmore
+Group=playmore
+
+# ⚠️ 下面两行改成你部署机器上 profiler/ 目录的绝对路径。
+#    脚本自己根据自身位置推导 PROFILER_HOME，无需再配环境变量。
+#    如需覆盖采样参数，用 Environment= 设置 conf/profiler.conf 里的同名变量，例如：
+#      Environment="INTERVAL_SECONDS=1800" "DURATION_SECONDS=30"
+WorkingDirectory=/opt/playmore/profiler
+ExecStart=/opt/playmore/profiler/bin/flamegraph-daemon.sh
+
+Restart=on-failure
+RestartSec=10s
+
+# 标准输出/错误进 journal
+StandardOutput=journal
+StandardError=journal
+
+# 安全限制（async-profiler 需 attach 目标进程，保持与目标同用户即可，不再额外收紧）
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

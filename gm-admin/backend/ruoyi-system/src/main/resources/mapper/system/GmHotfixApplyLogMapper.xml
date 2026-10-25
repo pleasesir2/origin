@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+"http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.system.mapper.GmHotfixApplyLogMapper">
+
+    <resultMap type="GmHotfixApplyLog" id="GmHotfixApplyLogResult">
+        <result property="id"           column="id"            />
+        <result property="patchId"      column="patch_id"      />
+        <result property="serverType"   column="server_type"   />
+        <result property="serverId"     column="server_id"     />
+        <result property="buildId"      column="build_id"      />
+        <result property="result"       column="result"        />
+        <result property="message"      column="message"       />
+        <result property="applyTime"    column="apply_time"    />
+        <result property="operator"     column="operator"      />
+    </resultMap>
+
+    <select id="selectApplyLogsByPatchId" parameterType="String" resultMap="GmHotfixApplyLogResult">
+        select id, patch_id, server_type, server_id, build_id, result, message, apply_time, operator
+        from gm_hotfix_apply_log
+        where patch_id = #{patchId}
+        order by apply_time desc, id desc
+    </select>
+
+    <insert id="insertApplyLog" parameterType="GmHotfixApplyLog">
+        insert into gm_hotfix_apply_log (
+            patch_id, server_type, server_id, build_id, result, message, apply_time, operator
+        ) values (
+            #{patchId}, #{serverType}, #{serverId}, #{buildId}, #{result}, #{message}, #{applyTime}, #{operator}
+        )
+    </insert>
+</mapper>

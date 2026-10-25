@@ -1,0 +1,106 @@
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### IntelliJ IDEA ###
+.idea/
+
+### Eclipse ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Mac OS ###
+.DS_Store
+
+### Python 缓存 ###
+__pycache__/
+*.pyc
+
+### Maven Shade Plugin 产物 ###
+dependency-reduced-pom.xml
+
+### 运行时产物统一收口（日志 / 数据备份 WAL / 热更输出） ###
+runtime/
+
+### 日志文件（旧路径兜底，防止旧配置启动时产物被提交） ###
+log/
+
+### JGroups FILE_PING 节点发现目录 ###
+jgroups-ping/
+
+### 缓存持久化兜底目录（仅仓库根；勿用 cache/ 裸模式——会误伤 api/src/main/java/org/playmore/api/cache/ 源码目录） ###
+/cache/
+
+### 项目本地 JDK（不提交二进制） ###
+.jdk25/
+jdk-*.zip
+jdk-*.tar.gz
+
+### 代码生成器本地配置（含本地 JDK 路径，不提交） ###
+.codegen.env
+
+### 本地构建日志与运行时节点标记 ###
+build-c.log
+/node-id-*.marker
+
+### CodeGraph 本地索引 ###
+.codegraph/
+
+### WAL 运行时数据 ###
+data/wal/
+*.wal
+
+### PowerShell 重定向误产生的垃圾文件 ###
+$null
+
+### 各模块运行时日志 ###
+game/log/
+gateway/log/
+
+### 热更重编译输出 ###
+recompile-output/
+
+### CodeBuddy 规则缓存 ###
+.codebuddy/
+
+### IDE Plugin 构建产物 ###
+tools/ide-plugin/.gradle/
+tools/ide-plugin/.intellijPlatform/
+tools/ide-plugin/bin/
+
+### gm-admin 前端 node_modules ###
+gm-admin/frontend/node_modules/
+gm-admin/frontend/dist/
+
+### h5-client node_modules 与构建产物 ###
+h5-client/node_modules/
+h5-client/dist/
+
+### ops 诊断脚本 node_modules（scripts/ops 仅本地 npm install） ###
+scripts/ops/node_modules/
+
+### JVM 故障转储（hs_err_pid*.log / replay_pid*.log） ###
+hs_err_pid*.log
+replay_pid*.log
+
+### 临时 Vert.x 源码解压目录 ###
+.tmp-vertx-src/

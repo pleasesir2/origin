@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration status="INFO" monitorInterval="1800" shutdownHook="disable">
+
+    <Properties>
+        <!-- 运行时产物统一收口：默认写入仓库根 runtime/log/account（约定工作目录为模块目录），可用 -DLOG_HOME=xxx 覆盖 -->
+        <!-- 属性名必须与系统属性名（LOG_HOME）不同：sys: 查找失败回退同名配置属性会触发插值循环告警 -->
+        <Property name="LOG_DIR">${sys:LOG_HOME:-../runtime/log/account}</Property>
+        <Property name="LOG_PATTERN">%date{HH:mm:ss.SSS} [%X{trace_id}] [%X{span_id}] [%X{role_id}] [%thread] %logger{36}:%L - %msg%n</Property>
+        <Property name="LOG_PATTERN_WITH_LEVEL">%date{HH:mm:ss.SSS} %level [%X{trace_id}] [%X{span_id}] [%X{role_id}] [%thread] %logger{36}:%L - %msg%n</Property>
+        <property name="COMMON_LOG_FILE_NAME">${LOG_DIR}/common</property>
+        <property name="ERROR_LOG_FILE_NAME">${LOG_DIR}/error</property>
+        <property name="WARN_LOG_FILE_NAME">${LOG_DIR}/warn</property>
+        <property name="ETCD_LOG_FILE_NAME">${LOG_DIR}/etcd-registry</property>
+    </Properties>
+
+    <appenders>
+        <Console name="Console" target="SYSTEM_OUT">
+            <PatternLayout pattern="%d{HH:mm:ss.SSS} [%X{trace_id}] [%X{span_id}] [%X{role_id}] [%t] %-5level %logger{36}:%L - %msg%n"/>
+        </Console>
+
+        <RollingFile name="ERROR" fileName="${LOG_DIR}/error.log"
+                     filePattern="${ERROR_LOG_FILE_NAME}/%d{yyyyMMdd}/error.log.%d{yyyy-MM-dd}_%i.gz">
+            <!-- 仅接收 ERROR 及以上级别（filter 挂在 appender 上：appender-ref 不支持 filter 子元素） -->
+            <ThresholdFilter level="ERROR" onMatch="ACCEPT" onMismatch="DENY"/>
+            <PatternLayout pattern="${LOG_PATTERN_WITH_LEVEL}"/>
+            <Policies>
+                <SizeBasedTriggeringPolicy size="256MB"/>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+            </Policies>
+            <DefaultRolloverStrategy max="10000">
+                <Delete basePath="${ERROR_LOG_FILE_NAME}" maxDepth="2">
+                    <IfFileName glob="*/error.log.*"/>
+                    <IfLastModified age="15d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+
+        <RollingFile name="WARN" fileName="${LOG_DIR}/warn.log"
+                     filePattern="${WARN_LOG_FILE_NAME}/warn.log.%d{yyyy-MM-dd}_%i.gz">
+            <!-- 仅接收 WARN 级别：先 DENY ERROR 及以上，再 ACCEPT WARN，其余 DENY -->
+            <Filters>
+                <ThresholdFilter level="ERROR" onMatch="DENY" onMismatch="NEUTRAL"/>
+                <ThresholdFilter level="WARN" onMatch="ACCEPT" onMismatch="DENY"/>
+            </Filters>
+            <PatternLayout pattern="${LOG_PATTERN_WITH_LEVEL}"/>
+            <Policies>
+                <SizeBasedTriggeringPolicy size="256MB"/>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+            </Policies>
+            <DefaultRolloverStrategy max="10000">
+                <Delete basePath="${WARN_LOG_FILE_NAME}" maxDepth="2">
+                    <IfFileName glob="*/warn.log.*"/>
+                    <IfLastModified age="15d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+
+        <RollingFile name="COMMON" fileName="${LOG_DIR}/common.log"
+                     filePattern="${COMMON_LOG_FILE_NAME}/%d{yyyyMMdd}/common.log.%d{yyyy-MM-dd}_%i.gz">
+            <PatternLayout pattern="${LOG_PATTERN}"/>
+            <Policies>
+                <OnStartupTriggeringPolicy/>
+                <SizeBasedTriggeringPolicy size="256MB"/>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+            </Policies>
+            <DefaultRolloverStrategy max="10000">
+                <Delete basePath="${COMMON_LOG_FILE_NAME}" maxDepth="2">
+                    <IfFileName glob="*/common.log.*"/>
+                    <IfLastModified age="15d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+
+        <!-- 注册中心对账日志（etcd.registry 独立通道，避免周期对账 INFO 刷屏污染 common.log） -->
+        <RollingFile name="ETCD" fileName="${LOG_DIR}/etcd-registry.log"
+                     filePattern="${ETCD_LOG_FILE_NAME}/etcd-registry.log.%d{yyyy-MM-dd}_%i.gz">
+            <PatternLayout pattern="${LOG_PATTERN_WITH_LEVEL}"/>
+            <Policies>
+                <OnStartupTriggeringPolicy/>
+                <SizeBasedTriggeringPolicy size="256MB"/>
+                <TimeBasedTriggeringPolicy interval="1" modulate="true"/>
+            </Policies>
+            <DefaultRolloverStrategy max="10000">
+                <Delete basePath="${ETCD_LOG_FILE_NAME}" maxDepth="2">
+                    <IfFileName glob="*/etcd-registry.log.*"/>
+                    <IfLastModified age="15d"/>
+                </Delete>
+            </DefaultRolloverStrategy>
+        </RollingFile>
+    </appenders>
+
+    <loggers>
+        <!-- 注册中心对账日志：etcd.registry 独立通道（注册/KeepAlive自愈/Watch重连/全量对账/节点上下线），
+             additivity=false 不再进 common.log；ERROR 经 ERROR appender 双写 error.log 保留统一告警 -->
+        <AsyncLogger name="etcd.registry" level="info" additivity="false" includeLocation="true">
+            <appender-ref ref="ETCD"/>
+            <appender-ref ref="Console"/>
+            <appender-ref ref="ERROR"/>
+        </AsyncLogger>
+
+        <!-- 根 logger：includeLocation=true 抓取调用位置（%L 生效的前提） -->
+        <AsyncRoot level="INFO" includeLocation="true">
+            <appender-ref ref="Console"/>
+            <appender-ref ref="COMMON"/>
+            <!-- WARN 级别 → warn.log（仅 WARN，不含 ERROR；filter 内置于 WARN appender） -->
+            <appender-ref ref="WARN"/>
+            <!-- ERROR 及以上 → error.log（filter 内置于 ERROR appender） -->
+            <appender-ref ref="ERROR"/>
+        </AsyncRoot>
+    </loggers>
+</configuration>

@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>suspension-runtime</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+    <description>
+        虚拟线程挂起检测 - 业务运行时 API。
+        提供 SuspensionScope 手动作用域、@DetectSuspension/@NonSuspending 注解接入、
+        采样、异步汇总上报（指标 + 限频日志）、JFR pinning 辅助监控与动态降级。
+        运行时不依赖 playmore-core：指标直写 Micrometer globalRegistry（与
+        MetricsManager 同一注册表），配置复用 Typesafe Config 加载链（application.conf）。
+    </description>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>suspension-bootstrap</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+        <!-- 指标：与 common 模块 MetricsManager 共用 micrometer globalRegistry -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <version>${micrometer.version}</version>
+        </dependency>
+        <!-- 配置：与 AppConfig 同一加载链（reference.conf / application.conf / 系统属性） -->
+        <dependency>
+            <groupId>com.typesafe</groupId>
+            <artifactId>config</artifactId>
+            <version>${typesafe.config.version}</version>
+        </dependency>
+        <!-- 日志：与全项目一致的 log4j2 API -->
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-api</artifactId>
+            <version>${log4j-api.version}</version>
+        </dependency>
+        <!-- Guice AOP（注解方式接入，可选使用） -->
+        <dependency>
+            <groupId>com.google.inject</groupId>
+            <artifactId>guice</artifactId>
+            <version>${guice.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
+        <!-- 测试：Agent 自引导 + JUnit4 -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>suspension-agent</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <version>4.13.2</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.logging.log4j</groupId>
+            <artifactId>log4j-core</artifactId>
+            <version>${log4j-api.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.2</version>
+                <configuration>
+                    <!-- 允许测试 JVM 通过 Attach API 自引导加载 Agent -->
+                    <argLine>-Djdk.attach.allowAttachSelf=true</argLine>
+                    <trimStackTrace>false</trimStackTrace>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

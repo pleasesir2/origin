@@ -1,0 +1,161 @@
+syntax = "proto3";
+package playmore.chat.client;
+
+option java_package = "org.playmore.common.chat.client.proto";
+option java_multiple_files = true;
+
+// 聊天客户端协议（doc/refactor/44 §12.2）。
+// 频道寻址：客户端只提供语义参数，永不构造 Redis key（§15-N1）。
+// ⚠️ WORLD 的 zoneId、ALLIANCE 的 allianceId 一律由 game 侧权威填充，
+//    客户端即使传了也被忽略（§2.6-收益 4 防伪造）。
+enum ChatChannelKind {
+  CHANNEL_UNSPECIFIED = 0;
+  CHANNEL_WORLD = 1;
+  CHANNEL_REGION = 2;
+  CHANNEL_ALLIANCE = 3;
+  CHANNEL_PRIVATE = 4;
+  CHANNEL_SYSTEM = 5;
+  CHANNEL_CROSS = 6;
+}
+
+// 频道寻址：客户端只提供语义参数，永不构造 Redis key
+message ChatChannelRef {
+  ChatChannelKind kind      = 1;
+  int64           target_id = 2;  // 仅 PRIVATE 有效（对方 roleId）；REGION 为 regionId
+}
+
+message ChatMsg {
+  string ck = 1;                  // 频道 key（服务端回填，客户端不构造）
+  int64  mid = 2;                 // 房间内序号（连续单调，客户端据此去重/排序/补洞）
+  int64  sender_role_id = 3;
+  string sender_name = 4;
+  string sender_portrait = 5;
+  int32  sender_frame = 6;
+  int32  sender_camp = 7;
+  string sender_alliance_tag = 8;
+  string content = 9;
+  int32  msg_type = 10;           // 1文本 2表情 3图片 4语音 5模板 6系统
+  int64  chat_time = 11;
+  int32  template_id = 12;
+  string extra = 13;
+  int64  uid = 14;                // 全局唯一消息 id
+}
+
+message ChatSendRq {
+  ChatChannelRef channel = 1;
+  string content = 2;
+  int32 msg_type = 3;
+  string extra = 4;
+  string client_msg_id = 5;       // 客户端幂等 id，重试必须复用（§14.8）
+}
+message ChatSendRs {
+  int32 code = 1;
+  int64 mid = 2;
+  string ck = 3;
+  int64 uid = 4;
+  int64 cd_ms = 5;                // 被限流时的冷却剩余毫秒
+  string client_msg_id = 6;       // 客户端发言幂等 id 回传（回执与本条发言配对，回包驱动显示）
+}
+
+message ChatHistoryRq {
+  ChatChannelRef channel = 1;
+  int64 since_mid = 2;            // 游标：本地最大 mid（0 = 首次拉取最近一页）
+  int32 limit = 3;
+  int64 before_mid = 4;           // 向前翻页游标（0 = 不启用；> 0 取 mid < beforeMid 的最近一页——
+                                  // Mongo 权威，与 rs.oldest_mid 配对使用，评审#1）
+}
+message ChatHistoryRs {
+  int32 code = 1;
+  string ck = 2;
+  repeated ChatMsg msgs = 3;      // 按 mid 升序
+  bool has_more = 4;
+  int64 oldest_mid = 5;           // 本页最老 mid（向上翻页游标）
+  int64 latest_mid = 6;           // 频道当前水位（零缺口跳过判据，§10.6.4）
+}
+
+message ChatSession {
+  string ck = 1;                  // 私聊会话 key pm:{min}-{max}
+  int64 peer_role_id = 2;
+  string peer_name = 3;
+  string peer_portrait = 4;
+  string last_content = 5;
+  int64 last_msg_time = 6;
+  int64 latest_mid = 7;
+  int64 read_mid = 8;
+  int32 unread = 9;
+}
+message ChatSessionListRq { int32 limit = 1; }
+message ChatSessionListRs {
+  int32 code = 1;
+  repeated ChatSession sessions = 2;
+}
+
+message ChatReadRq {
+  ChatChannelRef channel = 1;
+  int64 read_mid = 2;
+}
+message ChatReadRs {
+  int32 code = 1;
+  string ck = 2;
+  int32 unread = 3;
+}
+
+// 客户端订阅协议（ChatSubscribeRq/Rs，6009/6010）已退役（墓碑）：
+// 订阅由服务器内部事件驱动（登录/入盟/退盟 → game ChatFanoutIndex），
+// 无客户端订阅入口（决策权在服务器，R18 兜底场景随订阅表收敛 game 而消失）。
+
+// ===== 推送（chat → gateway → client，不经 game，§7.3）=====
+
+message ChatMsgNtf { ChatMsg msg = 1; }
+
+// 合并下发（S1 扩散风暴防护：50ms 窗口聚合，§10.6.2）
+message BatchChatMsgNtf {
+  repeated ChatMsg msgs = 1;
+  int32 dropped = 2;              // 降采样丢弃计数（「消息过快，已省略 N 条」）
+}
+
+// 拉模式兜底（L3 降级：只推水位提示 ~20B，§10.6.7）
+message ChatHintNtf {
+  string ck = 1;
+  int64 latest_mid = 2;
+}
+
+message ChatMuteNtf {
+  int64 until_time = 1;
+  string reason = 2;
+}
+
+// ===== 私聊黑名单（docs/refactor/45）=====
+// 生效范围：仅私聊。语义单向 —— A 拉黑 B ⇒ B 无法私聊 A，A 仍可私聊 B。
+
+// 拉黑操作
+message ChatBlockRq {
+  int64  target_role_id = 1;      // 目标玩家（op=3 清空时忽略）
+  int32  op             = 2;      // 1=拉黑 2=解除 3=清空全部
+  string target_name    = 3;      // 昵称快照（展示用；服务端消毒后存储，永不参与判定）
+}
+message ChatBlockRs {
+  int32 code           = 1;       // 0成功 1内部错误 2非法目标 3已达上限 4未拉黑 5功能关闭 6操作过快
+  int64 target_role_id = 2;       // 回显（与请求配对）
+  int32 op             = 3;       // 回显
+  int32 total          = 4;       // 变更后黑名单数量
+  int32 limit          = 5;       // 上限（客户端提示用）
+}
+
+// 黑名单条目
+message ChatBlockEntry {
+  int64  role_id    = 1;
+  string name       = 2;          // 昵称快照（可能过期，仅展示）
+  int64  block_time = 3;          // 拉黑时间（ms）
+}
+message ChatBlockListRq {
+  int32 limit = 1;                // 期望条数（服务端 clamp 到 [1, max-size]）
+}
+message ChatBlockListRs {
+  int32 code = 1;                 // 0成功 1内部错误
+  repeated ChatBlockEntry entries = 2;   // 按 block_time 倒序
+  int32 limit = 3;                // 服务端上限（客户端展示 "3/100"）
+}
+
+// 预留（本期不实现，§11.2）：黑名单变更推送（多端同步 / GM 强解即时通知）
+// message ChatBlockChangedNtf { int64 target_role_id = 1; int32 op = 2; int32 total = 3; }

@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package playmore;
+
+option java_package = "org.playmore.pb";
+option java_outer_classname = "CommonPb";
+
+// 功能数据基类（用于存储各功能模块的 pb 数据，proto3 版本）
+// 不再使用 extensions 机制，各功能模块的数据通过 Any 承载
+message FunctionClientBase {
+    // 功能类型
+    int32 type = 1;
+}

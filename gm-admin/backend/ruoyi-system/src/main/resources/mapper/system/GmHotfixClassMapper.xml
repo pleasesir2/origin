@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+"http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.system.mapper.GmHotfixClassMapper">
+
+    <resultMap type="GmHotfixClass" id="GmHotfixClassResult">
+        <result property="id"               column="id"                />
+        <result property="patchId"          column="patch_id"          />
+        <result property="fqcn"             column="fqcn"              />
+        <result property="source"           column="source"            />
+        <result property="fileName"         column="file_name"         />
+        <result property="baselineSha256"   column="baseline_sha256"   />
+        <result property="applyMode"        column="apply_mode"        />
+    </resultMap>
+
+    <select id="selectClassesByPatchId" parameterType="String" resultMap="GmHotfixClassResult">
+        select id, patch_id, fqcn, source, file_name, baseline_sha256, apply_mode
+        from gm_hotfix_class
+        where patch_id = #{patchId}
+        order by id
+    </select>
+
+    <select id="selectFqcnListByPatchId" parameterType="String" resultType="String">
+        select fqcn from gm_hotfix_class where patch_id = #{patchId} order by id
+    </select>
+
+    <insert id="insertClass" parameterType="GmHotfixClass">
+        insert into gm_hotfix_class (patch_id, fqcn, source, file_name, baseline_sha256, apply_mode)
+        values (#{patchId}, #{fqcn}, #{source}, #{fileName}, #{baselineSha256}, #{applyMode})
+    </insert>
+
+    <insert id="insertClassBatch" parameterType="java.util.List">
+        insert into gm_hotfix_class (patch_id, fqcn, source, file_name, baseline_sha256, apply_mode)
+        values
+        <foreach collection="list" item="item" separator=",">
+            (#{item.patchId}, #{item.fqcn}, #{item.source}, #{item.fileName}, #{item.baselineSha256}, #{item.applyMode})
+        </foreach>
+    </insert>
+</mapper>

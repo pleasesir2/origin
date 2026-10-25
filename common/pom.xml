@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>playmore-core</artifactId>
+    <version>1.0-SNAPSHOT</version>
+
+    <!--
+      核心模块（契约 + 无状态工具 + 12 个业务 proto + 指标记录 API）。
+      Java 包名保持 org.playmore.common.* 不变（仅 Maven 坐标为 playmore-core），
+      因此全仓 import 零改动；目录名保留 common/。
+      禁止依赖：grpc / etcd / OpenTelemetry / mongo / org.playmore.api.*
+                / org.playmore.common.transport.*（见 AGENTS.md 上锁规则）。
+    -->
+
+    <properties>
+
+    </properties>
+
+    <dependencies>
+        <!-- 虚拟线程挂起检测运行时 API（CoroutineLock / CoroutineSync 依赖；
+             未加载 agent 时作用域为 NOOP 零开销，fail-open 不影响业务） -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>suspension-runtime</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+        <dependency>
+            <groupId>com.esotericsoftware</groupId>
+            <artifactId>reflectasm</artifactId>
+            <version>1.11.9</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>3.17.0</version>
+        </dependency>
+        <dependency>
+            <groupId>com.esotericsoftware</groupId>
+            <artifactId>kryo</artifactId>
+            <version>5.6.2</version>
+            <scope>compile</scope>
+        </dependency>
+
+        <!-- fastjson2（JSON 序列化/反序列化） -->
+        <dependency>
+            <groupId>com.alibaba.fastjson2</groupId>
+            <artifactId>fastjson2</artifactId>
+            <version>2.0.55</version>
+        </dependency>
+
+        <!-- protobuf（与游戏客户端通讯） -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>3.25.5</version>
+        </dependency>
+
+        <!-- ClassGraph（高性能 classpath 扫描，用于 @AutoBind 自动注册） -->
+        <dependency>
+            <groupId>io.github.classgraph</groupId>
+            <artifactId>classgraph</artifactId>
+            <version>4.8.179</version>
+        </dependency>
+
+        <!-- Micrometer Core（RPC 指标采集，仅引入 core，不绑定具体 Registry 实现） -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <version>${micrometer.version}</version>
+        </dependency>
+
+        <!-- MapDB（高性能嵌入式 Java 数据库，用于本地 WAL + 全量快照备份） -->
+        <dependency>
+            <groupId>org.mapdb</groupId>
+            <artifactId>mapdb</artifactId>
+            <version>3.1.0</version>
+        </dependency>
+
+        <!-- vertx-mongo-client 从 api 下沉到 core（4.5 降级）：
+             作为传递载体向 api 及下游模块统一供给 4.5 线 Mongo 客户端，
+             版本锚点与依赖治理在 core 单点收口（core 自身代码不 import mongo 类型，
+             CoreModuleArchTest 的 io.vertx.ext.mongo 禁引规则保持不变）。 -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-mongo-client</artifactId>
+        </dependency>
+
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- protobuf + gRPC + Vert.x gRPC 生成链（ascopes 插件：JVM 插件在 JVM 内运行，
+                 不产生 winRun4J wrapper exe，从机制上免疫安全软件拦截；VertxGrpcStubRunner 已退役） -->
+            <plugin>
+                <groupId>io.github.ascopes</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <version>5.1.8</version>
+
+                <configuration>
+                    <!-- protoc 本体：Maven Central 官方签名 exe，版本与 protobuf-java 对齐 -->
+                    <protoc kind="binary-maven">
+                        <version>3.25.5</version>
+                    </protoc>
+
+                    <!-- proto 源目录（覆盖默认的 src/main/protobuf） -->
+                    <sourceDirectories>
+                        <sourceDirectory>${project.basedir}/src/main/proto</sourceDirectory>
+                    </sourceDirectories>
+
+                    <!-- 输出目录（registerAsCompilationRoot 默认 true，自动注册为编译根） -->
+                    <outputDirectory>${project.build.directory}/generated-sources/protobuf/java</outputDirectory>
+
+                    <!-- 不把 .proto 源打进产物 jar（4.x 起默认 true，必须显式关闭） -->
+                    <embedSourcesInClassOutputs>false</embedSourcesInClassOutputs>
+
+                    <!--
+                      gRPC 服务插件已移除：本模块 proto 纯消息无 service 声明，
+                      grpc-java / vertx-grpc 插件本就零产出；4.5 降级后 vertx-grpc
+                      插件（5.x 形态）整体退役，RPC 绑定类由 codegen 自持生成（见 transport）。
+                    -->
+                </configuration>
+
+                <executions>
+                    <execution>
+                        <goals>
+                            <!-- 单 goal 取代原 compile + compile-custom 两个 execution -->
+                            <goal>generate</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+              依赖层上锁：与 CoreModuleArchTest（import 层）互补。
+              enforcer 在构建期失败，比测试期更早；ArchUnit 更准（能抓"依赖在但不该用"）。
+              规则出处：AGENTS.md「上锁规则」。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-core-thin-dependencies</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <!-- gRPC / etcd / OTel 归 playmore-transport -->
+                                        <exclude>io.grpc:*</exclude>
+                                        <exclude>io.vertx:vertx-grpc-*</exclude>
+                                        <exclude>io.vertx:vertx-grpcio-*</exclude>
+                                        <exclude>io.etcd:*</exclude>
+                                        <exclude>io.opentelemetry:*</exclude>
+                                        <exclude>io.opentelemetry.semconv:*</exclude>
+                                        <!-- Redis 客户端归 playmore_api；
+                                             Mongo 客户端 4.5 降级后已下沉本模块（MongoClientSettings 驻留 core） -->
+                                        <exclude>io.vertx:vertx-redis-client</exclude>
+                                        <!-- 依赖方向必须 core ← transport ← api 单向 -->
+                                        <exclude>org.playmore:playmore-transport</exclude>
+                                        <exclude>org.playmore:playmore_api</exclude>
+                                    </excludes>
+                                    <message>
+                                        playmore-core 只放契约与无状态工具：gRPC/etcd/OTel 归 playmore-transport，
+                                        Redis 客户端归 playmore_api，且禁止反向依赖上层模块（见 AGENTS.md 上锁规则）。
+                                    </message>
+                                </bannedDependencies>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

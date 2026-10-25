@@ -1,0 +1,171 @@
+# 协议 ID 段配置（人工维护，低频改）
+#
+# 分配策略（append-only）：
+#   - 账本里已有的 cmdId 永不变更、永不回收
+#   - 新协议只从 nextRq / nextNtf 往前加
+#   - skipRanges 冻结历史空洞；后方段起点自动变成篱笆
+#   - rqRange / ntfRange 写成 [lo] 即开放上界，不必再人手改 hi
+#
+# 字段说明：
+#   cmdClass    生成的 Java 常量类全限定名（同路径覆盖写出）
+#   javaRoot    该段常量类的输出源码根（缺省取 output.defaultJavaRoot；跨模块路由用）
+#   audience    client | internal（写入 protocol-catalog.json；缺省 client）
+#   doc         原样写进生成类 Javadoc 的说明文字
+#   rqRange     [lo] 开放上界 | [lo, hi] 闭区间；lo 必须为奇数；Rs = Rq + 1
+#   ntfRange    同上，Ntf/Sync 仅分配偶数号（游标落奇数即弃号跳过，逐 2 追加；
+#               存量奇数号一次性迁移：旧号打墓碑不回收，message 拿新偶数号）
+#   skipRanges  段内冻结空洞（历史余量 / 推送段占用）；新分配会越过，旧号不受影响
+#   protoFiles  参与扫描的 proto 白名单；include 缺省表示"该文件所有后缀命中的顶层 message"
+#   noReply     显式声明"只有 Rq 没有 Rs"的 message 全名（handler 须写 rsCmd = 0）
+#
+# 详见 docs/requirements/protocol-id-codegen.md
+
+version: 1
+
+# ==================== 产物落盘布局（模块拆分后的跨模块路由） ====================
+# 模块三分（core / transport / api）后，*Cmd 常量类不再全部落在 core：
+#   - EventBusForwardCmd / TransportCmd 属传输控制面 → transport 模块
+#   - 其余业务段仍在 core
+# ProtocolMessages 会 import 全部段的 *Cmd 类，因此必须落在能同时看见所有
+# javaRoot 的模块（依赖链最上层，当前 = transport）。
+# 将来再拆模块时，只改本块与对应段的 javaRoot，生成器代码零改动。
+output:
+  # 段未显式声明 javaRoot 时的默认源码根
+  defaultJavaRoot: common/src/main/java
+  # cmdId → Parser 映射表的落盘路径（含包路径与文件名）
+  messagesPath: transport/src/main/java/org/playmore/common/protocol/ProtocolMessages.java
+
+handlerRoots:
+  - game/src/main/java
+  - chat/src/main/java
+
+# ==================== 纳管段：参与扫描、自增分配与 Java 常量生成 ====================
+segments:
+  login:
+    cmdClass: org.playmore.common.login.LoginCmd
+    audience: client
+    doc: |
+      登录流程命令 ID 常量（cmdId）。
+      历史兼容：网关 {@code VertxWebSocketServer.getBeginGameRsCmd()} 返回 {@link #BEGIN_GAME_RS}（1102），
+      回包时网关据此把 roleId 绑定到连接。
+    # 已占用 1101~1104；新协议从 1105 起追加，撞上后方段起点即停
+    rqRange: [1101]
+    protoFiles:
+      - path: common/src/main/proto/login.proto
+
+  chat:
+    cmdClass: org.playmore.common.chat.ChatCmd
+    audience: client
+    doc: |
+      聊天命令 ID 常量（cmdId）。Rq/Rs 段 6001~6300；推送段 6301~6400。
+      Handler 注册在 game 模块（route="player"），game 内部转发到 chat 服（docs/refactor/44 §2.6）。
+    # 已占用 6001~6010（6009/6010 ChatSubscribe 已退役墓碑）；新协议从 6011 起追加，自动停在 chat_ntf 段起点前
+    rqRange: [6001]
+    skipRanges:
+      # chat_ntf 推送段占用
+      - [6301, 6400]
+    protoFiles:
+      - path: common/src/main/proto/chat_client.proto
+        include: [ChatSendRq, ChatSendRs, ChatHistoryRq, ChatHistoryRs,
+                  ChatSessionListRq, ChatSessionListRs, ChatReadRq, ChatReadRs,
+                  ChatBlockRq, ChatBlockRs, ChatBlockListRq, ChatBlockListRs]
+
+  chat_ntf:
+    cmdClass: org.playmore.common.chat.ChatNtfCmd
+    audience: client
+    doc: |
+      聊天 → 客户端推送命令 ID 常量（cmdId）。
+      由 chat 服经 gateway 订阅表扇出推给客户端，无请求侧配对。
+    # 已占用 6301~6304；新推送从 6305 起追加
+    ntfRange: [6301, 6400]
+    protoFiles:
+      - path: common/src/main/proto/chat_client.proto
+        include: [ChatMsgNtf, BatchChatMsgNtf, ChatHintNtf, ChatMuteNtf]
+
+  groovy:
+    cmdClass: org.playmore.common.groovy.GroovyCmd
+    audience: internal
+    doc: |
+      Groovy 远程脚本执行命令 ID 常量（cmdId）。
+      编号段：9001~9100。
+    rqRange: [9001, 9100]
+    protoFiles:
+      - path: common/src/main/proto/framework_cmd.proto
+        include: [GroovyExecuteRq, GroovyExecuteRs]
+
+  circuit:
+    cmdClass: org.playmore.common.circuit.CircuitCmd
+    audience: internal
+    doc: |
+      框架控制面单向推送命令 ID 常量（cmdId）。编号段：9101~9200（仅偶数号）。
+      熔断状态同步走 CircuitStateSyncCodec 编解码；
+      禁言缓存失效（InvalidateMuteNtf）由 account GM 操作后 cast 到 game。
+    ntfRange: [9101, 9200]
+    protoFiles:
+      - path: common/src/main/proto/framework_cmd.proto
+        include: [CircuitStateSyncNtf, InvalidateMuteNtf]
+
+  eventbus_forward:
+    cmdClass: org.playmore.common.transport.EventBusForwardCmd
+    javaRoot: transport/src/main/java
+    audience: internal
+    doc: |
+      EventBus 直通转发命令 ID 常量（cmdId）。
+      编号段：9201~9300。由各服务 RpcCmdRouter 的 EventBusForwardHook 处理，不走 @CmdHandler。
+    rqRange: [9201, 9300]
+    noReply: [playmore.internal.EventBusForwardRq]
+    protoFiles:
+      - path: common/src/main/proto/internal.proto
+        include: [EventBusForwardRq]
+
+  transport:
+    cmdClass: org.playmore.common.transport.TransportCmd
+    javaRoot: transport/src/main/java
+    audience: internal
+    doc: |
+      传输控制面命令 ID 常量（cmdId）。
+      编号段：9301~9400（Ntf 单向推送）。由 closeStatus 归一化而来，无业务 payload。
+    ntfRange: [9301, 9400]
+    protoFiles:
+      - path: common/src/main/proto/framework_cmd.proto
+        include: [ClientClosingNtf, GatewayOfflineNtf]
+
+  chat_rpc:
+    cmdClass: org.playmore.common.transport.ChatRpcCmd
+    javaRoot: transport/src/main/java
+    audience: internal
+    doc: |
+      聊天服内部 RPC 命令 ID 常量（cmdId）。
+      编号段：9401~9500。Game/Account 经 RpcChatService.Call 路由到 chat 服 @CmdHandler。
+      CHAT_BROADCAST_RQ（9413）：chat → game 聊天广播（ChatBroadcastRq 作为 Cast body 载荷，
+      2026-10-18 从独立 gRPC 方法 ChatBroadcast 归并进 RpcGameService.Cast）。
+    rqRange: [9401, 9500]
+    noReply: [playmore.transport.ChatBroadcastRq]
+    protoFiles:
+      - path: transport/src/main/proto/transport.proto
+        include: [ChatPublishRq, ChatPublishRs, ChatHistoryRq, ChatHistoryRs,
+                  ChatSessionsRq, ChatSessionsRs, ChatReadRq, ChatReadRs,
+                  ChatBlockRq, ChatBlockRs, ChatBlockListRq, ChatBlockListRs,
+                  ChatBroadcastRq]
+
+# ==================== 保留段：不扫描、不生成（当前为空；篱笆由后方 segments 起点承担） ====================
+reserved: {}
+
+# ==================== 调用门面（按账本 rq/rs 对生成强类型客户端） ====================
+# 字段：
+#   segment       必填  rq/rs 对来源段（账本段，须含成对 rq/rs）
+#   className     必填  生成类全限定名
+#   outputRoot    必填  输出源码根（项目根相对路径）
+#   interfaceName 必填  gRPC 服务名（RpcCallRuntime 的 interfaceName / 治理配置键）
+#   grpcMethod    可选  通用归并方法名，默认 Call
+#   timeoutMs     可选  调用方硬超时毫秒，默认 1200（须大于 consumer 配置 timeout）
+# 生成类统一：封包（RpcRequest+body）/ 解包（RpcResponse.rpc_request.body）/ 错误码兜底 / 硬超时；
+# 每协议一个 RpcMethodHandle，治理键 "call:<RQ 常量名>"（如 call:CHAT_PUBLISH_RQ），
+# 未配置时回落基础方法名 call 的接口级治理（ServiceRouter 兜底）。
+facades:
+  - segment: chat_rpc
+    className: org.playmore.game.rpc.chat.ChatRpcClient
+    outputRoot: game/src/main/java
+    interfaceName: RpcChatService
+    grpcMethod: Call
+    timeoutMs: 1200

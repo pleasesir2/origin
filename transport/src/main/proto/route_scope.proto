@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package playmore.transport;
+
+option java_package = "org.playmore.common.transport.proto";
+option java_multiple_files = true;
+
+// RPC 调用形式枚举（手工维护，与 server_type.proto 同先例）
+//
+// 取值含义：
+//   ONE    — 类型内负载均衡（默认）
+//   DIRECT — 定向调用（指定 target_server_id）
+//   ALL    — fire-and-forget 广播（配合 FanOutResultObserver）
+//
+// 新增枚举值时保持编号单调递增，勿复用已删除编号。
+enum RouteScope {
+  // 未指定（proto3 零值，旧版消息兼容：按 target_server_id 推断）
+  ROUTE_SCOPE_UNSPECIFIED = 0;
+  // 类型内负载均衡（Consumer 在目标 ServerType 的实例列表中 LB 选择一个）
+  ROUTE_SCOPE_ONE = 1;
+  // 定向调用（Consumer 直接路由到 target_server_id 指定的节点）
+  ROUTE_SCOPE_DIRECT = 2;
+  // fire-and-forget 广播（Consumer 向目标 ServerType 的所有节点逐一发送）
+  ROUTE_SCOPE_ALL = 3;
+}

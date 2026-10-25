@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.playmore</groupId>
+        <artifactId>playmore</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>playmore_game</artifactId>
+
+    <properties>
+        <maven.compiler.source>25</maven.compiler.source>
+        <maven.compiler.target>25</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+
+    <dependencies>
+        <!-- Quartz（手动初始化，不依赖 Spring Boot Starter） -->
+        <dependency>
+            <groupId>org.quartz-scheduler</groupId>
+            <artifactId>quartz</artifactId>
+            <version>2.3.2</version>
+        </dependency>
+
+        <!-- Kafka 客户端（替代 spring-kafka） -->
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+            <version>3.9.0</version>
+        </dependency>
+
+        <!-- https://mvnrepository.com/artifact/com.github.ben-manes.caffeine/caffeine -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+            <version>3.1.8</version>
+        </dependency>
+
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>3.25.5</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-core</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore-transport</artifactId>
+            <version>1.0-SNAPSHOT</version>
+        </dependency>
+
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore_api</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+        <!-- 热更模块：通过 Self-Extracting Agent 方式加载，无需单独部署 hotswap.jar -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>hotswap</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+        <!-- 虚拟线程挂起检测运行时 API（@DetectSuspension / @NonSuspending / SuspensionScope） -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>suspension-runtime</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+        <!-- 挂起检测 Agent：与 hotfix 同款的自启动（ServerBootstrap 反射调用 SuspensionAgentBootstrap），
+             打包进 fat jar 后即可免 -javaagent 外部参数运行 -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>suspension-agent</artifactId>
+            <version>1.0-SNAPSHOT</version>
+            <scope>compile</scope>
+        </dependency>
+
+        <!-- [doc/50 P0] playmore_processor 的 Maven reactor 依赖边。
+             annotationProcessorPaths 只是编译器插件配置，不是依赖图节点：
+             选择性构建（-pl chat,game -am）不会把 processor 纳入 reactor，
+             javac 会转而解析本机 .m2 中的陈旧 SNAPSHOT 处理器，
+             造成生成的订阅分发器与当前源码不一致（docs/refactor/50 §2.1）。
+             provided + optional：不进 fat jar、不传递；javac 显式 -processorpath 下无 classpath
+             自动发现，不会造成处理器重复注册。禁止当作普通编译依赖 import。 -->
+        <dependency>
+            <groupId>org.playmore</groupId>
+            <artifactId>playmore_processor</artifactId>
+            <version>${project.version}</version>
+            <scope>provided</scope>
+            <optional>true</optional>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>playmore_game</finalName>
+        <plugins>
+            <!--
+                覆盖父 POM 的 annotationProcessorPaths：
+                除 lombok 外，额外加载 playmore_processor 中的编译期注解处理器
+                （Subscribe / ExternalSubscribe / ScopeIsolation / EventBusPayload / VerticleEventScope 等）
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                            <version>${lombok.version}</version>
+                        </path>
+                        <path>
+                            <groupId>org.playmore</groupId>
+                            <artifactId>playmore_processor</artifactId>
+                            <version>${project.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <!-- 使用 maven-shade-plugin 替代 spring-boot-maven-plugin 打包 fat jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>org.playmore.game.GameBootstrap</mainClass>
+                                    <manifestEntries>
+                                        <!-- build 指纹：git-commit-id 插件属性 → MANIFEST.MF，运行期 BuildInfo 读回 -->
+                                        <Git-Commit>${git.commit.id.abbrev}</Git-Commit>
+                                        <Build-Time>${git.build.time}</Build-Time>
+                                    </manifestEntries>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

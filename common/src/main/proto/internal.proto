@@ -1,0 +1,110 @@
+syntax = "proto3";
+
+package playmore.internal;
+
+option java_package = "org.playmore.common.internal.proto";
+option java_outer_classname = "InternalProto";
+option java_multiple_files = true;
+
+import "google/protobuf/any.proto";
+
+// ==================== EventBus 内部传输消息 ====================
+
+// MongoDB 操作类型枚举
+enum PbMongoOperation {
+    MONGO_OP_UNSPECIFIED = 0;
+    MONGO_OP_INSERT_ONE = 1;
+    MONGO_OP_SAVE = 2;
+    MONGO_OP_FIND_ONE = 3;
+    MONGO_OP_FIND = 4;
+    MONGO_OP_UPDATE_ONE = 5;
+    MONGO_OP_UPDATE_MANY = 6;
+    MONGO_OP_DELETE_ONE = 7;
+    MONGO_OP_DELETE_MANY = 8;
+    MONGO_OP_COUNT = 9;
+    MONGO_OP_BATCH_INSERT = 10;
+}
+
+// MongoDB 操作消息（通过 EventBus 传递给 MongoDbActor 执行）
+// 所有字段使用 Protobuf 不可变类型，保证 EventBus 线程安全
+message PbMongoOperateMsg {
+    // 操作类型
+    PbMongoOperation operation = 1;
+    // 集合名称
+    string collection = 2;
+    // 查询条件（JSON 字符串）
+    string query = 3;
+    // 文档内容（JSON 字符串，用于 insert/save/update）
+    string document = 4;
+    // 更新操作（JSON 字符串，用于 update）
+    string update = 5;
+    // 返回字段（JSON 字符串，用于 find）
+    string fields = 6;
+    // 批量文档（JSON 字符串列表，用于 batch insert）
+    repeated string documents = 7;
+    // 目标数据库名称（为空则使用默认数据库，支持跨库操作）
+    string db_name = 8;
+    // 分片键：决定本操作路由到哪个 MongoDbActor 分片。
+    // 取文档主键（_id）的字符串形式，由 MongoOperateMsgBuilder 自动填充。
+    // 同一文档的所有操作必须得到同一分片键，否则分片内的写串行化保证失效（旧版本可能覆盖新版本）。
+    // 为空表示无主键语义（如按条件批量查询），路由时退化为轮询分片。
+    string shard_key = 9;
+
+    // ==================== Raw BSON 直传（PR-H，写路径零拷贝） ====================
+    // 高频写路径绕过 JSON String 编解码：
+    // JsonObject --BsonCodec--> BSON bytes --EventBus(bytes 零拷贝)--> RawBsonDocument(零拷贝) --> insertOne/updateOne。
+    // 对比旧链路：JsonObject → JSON String → 解析 → JsonObject → BasicDBObject → driver 内部再转 BSON。
+    // 三个字段任一非空即走 BSON 路径，与对应 JSON 字段互斥（旧客户端 JSON 字段继续兼容）。
+    // bson_document：save/insert 的文档（对应 document 字段）
+    bytes bson_document = 10;
+    // bson_update：update 的 {$set: ...} 载荷（对应 update 字段）
+    bytes bson_update = 11;
+    // bson_query：query 过滤条件（对应 query 字段，delete 的 _id 过滤）
+    bytes bson_query = 12;
+
+    // 为 true 时，updateOne 的守卫一条都没匹配到必须失败，不得按成功回包。
+    // 待回放写回使用；普通存档保持默认 false（0 修改只记观测）。
+    bool require_match = 13;
+}
+
+// ==================== RPC 直通 EventBus 转发 ====================
+
+// 跨进程 EventBus 直投载荷（cmdId = EventBusForwardCmd.EVENT_BUS_FORWARD_RQ）。
+// 用途：其他进程希望把一条消息直接送进本进程某个 EventBus 地址（如某个 PlayerActor），
+// 而不必为它单独定义一个 BaseRpcHandler。发送方把本消息塞进 RpcRequest.payload，
+// 接收方解包后直接投递到 EventBus。
+//
+// 线格式：
+//   RpcRequest {
+//     cmd_id = EVENT_BUS_FORWARD_RQ
+//     role_id / channel_id   ← 连接上下文（必达激活时用 channel_id）
+//     payload = Any.pack(EventBusForwardRq {
+//       event_address / target_id / must_deliver / reply
+//       payload = Any.pack(业务 protobuf)   ← 类型信息在 Any.type_url 里，无需额外字段
+//     })
+//   }
+//
+// 安全约束：允许远端往本进程任意 EventBus 地址投递任意对象是危险的，
+// 因此接收侧按「地址名 + payload.type_url」白名单校验（见 EventBusForwardRegistry），未登记一律拒绝。
+//
+// 命名：原 PbEventBusForward，为纳入 ProtocolIdCodeGenerator（Rq 后缀）而改名；字段编号不变。
+message EventBusForwardRq {
+    // 目标事件地址的枚举名（如 "SAVE_AND_ACK"），白名单查找键之一
+    string event_address = 1;
+    // 目标 Verticle 唯一标识（如 roleId）；该地址无唯一标识时为空
+    string target_id = 2;
+    // 业务载荷（Any）。type_url 即白名单的另一半；接收侧 unpack 成具体 Message 后原样投递 EventBus
+    google.protobuf.Any payload = 3;
+    // 是否必达（true 则投递前确保目标 PlayerActor 驻留，等价于消息头 mustDeliver）
+    bool must_deliver = 4;
+    // 是否需要应答（true 走 request/reply，false 走 fire-and-forget）
+    bool reply = 5;
+}
+
+// 玩家 Actor 激活上下文（仅「已在内存但未在线」经 EventBus 补绑）。
+// 冷部署 / 创角在 deployVerticle 前直写，不走本消息。
+message PbActivateContext {
+    string channel_id = 1;
+    int32 gateway_server_id = 2;
+    bool new_role = 3;
+}
