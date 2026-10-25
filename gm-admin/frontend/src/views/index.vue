@@ -3,11 +3,11 @@
     <el-row :gutter="20">
       <el-col :sm="24" :lg="14" style="padding-left: 20px">
         <div class="welcome-banner">
-          <h1>Playmore 游戏管理后台</h1>
+          <h1>origin 游戏管理后台</h1>
           <p class="subtitle">基于 RuoYi 框架打造的游戏运营管理平台</p>
         </div>
         <p>
-          Playmore 游戏管理后台是 Playmore 游戏服务器的配套管理工具，
+          origin 游戏管理后台是 origin 游戏服务器的配套管理工具，
           依托于 RuoYi 框架实现，提供玩家管理、游戏配置、数据监控、运营分析等核心功能。
         </p>
         <p>

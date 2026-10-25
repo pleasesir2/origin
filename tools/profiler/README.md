@@ -1,4 +1,4 @@
-# PlayMore 火焰图自动采集工具
+# origin 火焰图自动采集工具
 
 基于 [async-profiler](https://github.com/async-profiler/async-profiler)（Apache License 2.0）
 实现的定时火焰图采集守护进程：在运行本工程的 Linux 服务器上，自动发现游戏服 Java 进程，

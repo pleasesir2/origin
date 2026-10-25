@@ -2,7 +2,7 @@
 
 > 状态：审查修订完成，待按阶段实施与验收  
 > 日期：2026-08-27  
-> 适用工程：Playmore 当前工作区（包含本地未提交改动）  
+> 适用工程：origin 当前工作区（包含本地未提交改动）  
 > 关联文档：`docs/refactor/47-rpc-virtual-thread-execution-domain-plan.md`、`docs/rpc-dispatch-redesign-tasks.md`、`docs/rpc-static-codegen-tasks.md`  
 > 本次修订原因：原方案把 `BaseRpcHandler` 执行与 EventBus/Actor 绑定得过死。经源码审查确认，`RpcDispatchTarget` 才是 cmdId 命中后的正确扩展点；Actor 无关 Handler 可以经有界虚拟线程执行域直接交给 `RpcCmdExecutor`，无需额外 EventBus 中转。
 

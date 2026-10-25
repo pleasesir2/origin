@@ -1,4 +1,4 @@
-# Playmore 项目规则（Agent 通用）
+# origin 项目规则（Agent 通用）
 
 > 本文件是所有 AI 编程助手在本项目工作时的通用规则。
 

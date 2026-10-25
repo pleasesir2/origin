@@ -1,4 +1,4 @@
-# PlayMore Game Server 🎮
+# origin Game Server 🎮
 
 [![JDK Version](https://img.shields.io/badge/JDK-25+-blue)](https://openjdk.org/projects/jdk/25/)
 [![Vert.x Version](https://img.shields.io/badge/Vert.x-4.5-red)](https://vertx.io/)
@@ -13,7 +13,7 @@ Next-generation high-performance Java game server solution based on **Virtual Th
 
 ## 📖 Project Overview
 
-PlayMore is a lightweight, high-performance game server framework built on **Vert.x Actor Model** and **JDK 25 Virtual Threads**. It uses **Google Guice** for dependency injection and **Vert.x native gRPC + etcd** for inter-service communication and service discovery.
+origin is a lightweight, high-performance game server framework built on **Vert.x Actor Model** and **JDK 25 Virtual Threads**. It uses **Google Guice** for dependency injection and **Vert.x native gRPC + etcd** for inter-service communication and service discovery.
 
 ### Design Philosophy
 
@@ -46,7 +46,7 @@ PlayMore is a lightweight, high-performance game server framework built on **Ver
 ## 📁 Project Structure
 
 ```
-playmore/
+origin/
 ├── common/                # playmore-core — common utilities, @AutoBind, metrics, GracefulShutdown
 ├── transport/             # playmore-transport — Vert.x gRPC transport, etcd discovery, OTel, routing
 ├── api/                   # playmore_api — framework layer: Verticle/Actor bases, RPC dispatch, Disruptor, Redis/Mongo/session

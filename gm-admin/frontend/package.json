@@ -1,8 +1,8 @@
 {
   "name": "playmore",
   "version": "1.0.0",
-  "description": "Playmore游戏管理后台",
-  "author": "Playmore",
+  "description": "origin游戏管理后台",
+  "author": "origin",
   "license": "MIT",
   "type": "module",
   "scripts": {

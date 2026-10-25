@@ -1,4 +1,4 @@
-# Playmore OpenTelemetry 链路追踪统一与 gRPC 断链修复方案
+# origin OpenTelemetry 链路追踪统一与 gRPC 断链修复方案
 
 > 文档状态：已确认方案，待分阶段实施  
 > 编制日期：2026-08-21  

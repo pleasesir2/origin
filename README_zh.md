@@ -1,4 +1,4 @@
-# PlayMore 游戏服务器 🎮
+# origin 游戏服务器 🎮
 
 [![JDK Version](https://img.shields.io/badge/JDK-25+-blue)](https://openjdk.org/projects/jdk/25/)
 [![Vert.x Version](https://img.shields.io/badge/Vert.x-4.5-red)](https://vertx.io/)
@@ -13,7 +13,7 @@
 
 ## 📖 项目概述
 
-PlayMore 是一个轻量级、高性能的游戏服务器框架，基于 **Vert.x Actor 模型** 和 **JDK 25 虚拟线程** 构建。使用 **Google Guice** 进行依赖注入，通过 **Vert.x 原生 gRPC + etcd** 实现服务间通信和服务发现。
+origin 是一个轻量级、高性能的游戏服务器框架，基于 **Vert.x Actor 模型** 和 **JDK 25 虚拟线程** 构建。使用 **Google Guice** 进行依赖注入，通过 **Vert.x 原生 gRPC + etcd** 实现服务间通信和服务发现。
 
 ### 设计哲学
 
@@ -46,7 +46,7 @@ PlayMore 是一个轻量级、高性能的游戏服务器框架，基于 **Vert.
 ## 📁 项目结构
 
 ```
-playmore/
+origin/
 ├── common/                # playmore-core — 公共工具层：@AutoBind、指标、GracefulShutdown
 ├── transport/             # playmore-transport — Vert.x gRPC 传输层、etcd 发现、OTel、路由
 ├── api/                   # playmore_api — 框架层：Verticle/Actor 基类、RPC 分发、Disruptor、Redis/Mongo/会话

@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 echo ========================================
-echo   PlayMore Code Generator Suite
+echo   origin Code Generator Suite
 echo   (RPC DSL + Protocol ID + Proto)
 echo ========================================
 echo.
