@@ -23,7 +23,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -109,6 +111,7 @@ public final class MultiLevelCache<K, V> {
 
     private final ConcurrentHashMap<K, CacheNode<K, V>> store = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<K, Future<V>> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<K, Long> inFlightDeadlines = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<K, Future<Void>> retiring = new ConcurrentHashMap<>();
     private final ReadBuffer<CacheNode<K, V>> readBuffer = new ReadBuffer<>();
     private final WriteQueue<K, V> writeQueue = new WriteQueue<>();
@@ -349,6 +352,18 @@ public final class MultiLevelCache<K, V> {
         return startLoad(key, effectiveLoader, promise, placeholder, pinOnSettle);
     }
 
+    /**
+     * 当前在途加载距统一截止时间的剩余纳秒数（从占位时刻起算，含退役屏障等待）。
+     * 未配置超时返回 {@link Long#MAX_VALUE}；已过截止时间返回 {@code <= 0}。
+     */
+    public long remainingLoadNanos(K key) {
+        Long deadline = inFlightDeadlines.get(key);
+        if (deadline == null) {
+            return loadTimeout == null ? Long.MAX_VALUE : Math.max(1L, loadTimeout.toNanos());
+        }
+        return deadline == 0L ? Long.MAX_VALUE : deadline - System.nanoTime();
+    }
+
     private IllegalStateException loadRejected() {
         return new IllegalStateException("[MultiLevelCache:" + name + "] 已停止接收加载");
     }
@@ -387,22 +402,94 @@ public final class MultiLevelCache<K, V> {
 
     private Future<V> startLoad(K key, Function<? super K, ? extends Future<V>> effectiveLoader,
                                 Promise<V> promise, Future<V> placeholder, boolean pinOnSettle) {
+        // 统一 deadline 从占位时刻起算，覆盖：退役屏障等待 + loader（回放/读库/部署） + settle。
+        // terminated CAS 保证终态计数（endLoad / inFlight.remove / 指标 / promise 完成）恰好执行一次。
+        long timeoutNanos = loadTimeout != null ? Math.max(1L, loadTimeout.toNanos()) : 0L;
+        long deadlineNanos = timeoutNanos > 0L ? System.nanoTime() + timeoutNanos : 0L;
+        if (deadlineNanos != 0L) {
+            inFlightDeadlines.put(key, deadlineNanos);
+        }
+        AtomicBoolean terminated = new AtomicBoolean(false);
+        AtomicReference<Future<V>> loadRef = new AtomicReference<>();
+        AtomicBoolean lateLoadArmed = new AtomicBoolean(false);
+        AtomicReference<ScheduledFuture<?>> timerRef = new AtomicReference<>();
+        if (timeoutNanos > 0L) {
+            ScheduledFuture<?> timer = Maintainers.POOL.schedule(
+                    () -> timeoutLoad(key, placeholder, promise, deadlineNanos,
+                            terminated, loadRef, lateLoadArmed, timerRef),
+                    timeoutNanos, TimeUnit.NANOSECONDS);
+            timerRef.set(timer);
+            if (terminated.get()) {
+                timer.cancel(false);
+            }
+        }
+
         // 两阶段退役屏障：同 key 旧值还在异步卸载时，新加载必须等它结束。
+        // 若在等待旧代屏障期间超时，timeoutLoad 仅取消本次新加载需求，绝不强行打开旧代 retiring 屏障。
         Future<Void> retiringFuture = retiring.get(key);
         if (retiringFuture != null && !retiringFuture.isComplete()) {
             retiringFuture.onComplete(ar ->
-                    executeLoad(key, effectiveLoader, promise, placeholder, pinOnSettle));
+                    executeLoad(key, effectiveLoader, promise, placeholder, pinOnSettle,
+                            deadlineNanos, terminated, loadRef, lateLoadArmed, timerRef));
             return placeholder;
         }
-        executeLoad(key, effectiveLoader, promise, placeholder, pinOnSettle);
+        executeLoad(key, effectiveLoader, promise, placeholder, pinOnSettle,
+                deadlineNanos, terminated, loadRef, lateLoadArmed, timerRef);
         return placeholder;
     }
 
+    private void timeoutLoad(K key, Future<V> placeholder, Promise<V> promise, long deadlineNanos,
+                             AtomicBoolean terminated, AtomicReference<Future<V>> loadRef,
+                             AtomicBoolean lateLoadArmed, AtomicReference<ScheduledFuture<?>> timerRef) {
+        if (!terminated.compareAndSet(false, true)) {
+            return;
+        }
+        ScheduledFuture<?> timer = timerRef.getAndSet(null);
+        if (timer != null) {
+            timer.cancel(false);
+        }
+        Future<V> load = loadRef.get();
+        if (load != null && lateLoadArmed.compareAndSet(false, true)) {
+            // 已经发起过底层 loader：立刻登记迟到屏障，孤儿结果走 discard，新加载必须等卸载完成。
+            armLateLoad(key, load);
+        }
+        if (deadlineNanos != 0L) {
+            inFlightDeadlines.remove(key, deadlineNanos);
+        }
+        inFlight.remove(key, placeholder);
+        endLoad();
+        MetricsManager.increment(MultiLevelCacheMetric.LOAD_TIMEOUT, TAG_CACHE, name);
+        long ms = loadTimeout != null ? loadTimeout.toMillis() : 0L;
+        promise.fail(new TimeoutException(
+                "[MultiLevelCache:" + name + "] load timed out after " + ms + "ms, key: " + key));
+    }
+
     private void executeLoad(K key, Function<? super K, ? extends Future<V>> effectiveLoader,
-                             Promise<V> promise, Future<V> placeholder, boolean pinOnSettle) {
+                             Promise<V> promise, Future<V> placeholder, boolean pinOnSettle,
+                             long deadlineNanos, AtomicBoolean terminated,
+                             AtomicReference<Future<V>> loadRef, AtomicBoolean lateLoadArmed,
+                             AtomicReference<ScheduledFuture<?>> timerRef) {
+        if (terminated.get()) {
+            return;
+        }
+        if (deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L) {
+            timeoutLoad(key, placeholder, promise, deadlineNanos, terminated, loadRef, lateLoadArmed, timerRef);
+            return;
+        }
+
         // 等待旧值卸载期间若有显式写入，直接短路
         CacheNode<K, V> settled = store.get(key);
         if (settled != null && settled.tryTouchRead()) {
+            if (!terminated.compareAndSet(false, true)) {
+                return;
+            }
+            ScheduledFuture<?> timer = timerRef.getAndSet(null);
+            if (timer != null) {
+                timer.cancel(false);
+            }
+            if (deadlineNanos != 0L) {
+                inFlightDeadlines.remove(key, deadlineNanos);
+            }
             inFlight.remove(key, placeholder);
             endLoad();
             recordRead(settled);
@@ -418,6 +505,16 @@ public final class MultiLevelCache<K, V> {
                 throw new IllegalStateException("[MultiLevelCache:" + name + "] loader 返回 null Future, key: " + key);
             }
         } catch (Throwable t) {
+            if (!terminated.compareAndSet(false, true)) {
+                return;
+            }
+            ScheduledFuture<?> timer = timerRef.getAndSet(null);
+            if (timer != null) {
+                timer.cancel(false);
+            }
+            if (deadlineNanos != 0L) {
+                inFlightDeadlines.remove(key, deadlineNanos);
+            }
             inFlight.remove(key, placeholder);
             endLoad();
             MetricsManager.increment(MultiLevelCacheMetric.LOAD_FAILURE, TAG_CACHE, name);
@@ -425,12 +522,35 @@ public final class MultiLevelCache<K, V> {
             return;
         }
 
-        Future<V> guarded = loadTimeout != null
-                ? load.timeout(loadTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                : load;
+        loadRef.set(load);
+        if (terminated.get()) {
+            if (lateLoadArmed.compareAndSet(false, true)) {
+                armLateLoad(key, load);
+            }
+            return;
+        }
 
-        guarded.onComplete(ar -> {
-            // 代际 fencing：guarded 只完成一次；槽位校验是第二道防御。
+        load.onComplete(ar -> {
+            if (ar.succeeded() && deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L) {
+                // 完成时刻已越过统一截止时间：不得 settle，转入超时并回收迟到结果。
+                timeoutLoad(key, placeholder, promise, deadlineNanos, terminated, loadRef, lateLoadArmed, timerRef);
+                if (lateLoadArmed.compareAndSet(false, true)) {
+                    armLateLoad(key, load);
+                }
+                return;
+            }
+            if (!terminated.compareAndSet(false, true)) {
+                // 已被统一超时定时器收口：若此处才看到 load 引用则补挂迟到回收屏障。
+                if (lateLoadArmed.compareAndSet(false, true)) {
+                    armLateLoad(key, load);
+                }
+                return;
+            }
+            ScheduledFuture<?> timer = timerRef.getAndSet(null);
+            if (timer != null) {
+                timer.cancel(false);
+            }
+            // 代际 fencing：terminated CAS 保证单次进入；槽位校验是第二道防御。
             // loader 完成值为 null 表示目标不存在，不沉淀，原样返回 null。
             if (ar.succeeded() && ar.result() != null) {
                 if (inFlight.get(key) == placeholder) {
@@ -442,9 +562,13 @@ public final class MultiLevelCache<K, V> {
                 } else {
                     notifyDiscard(key, ar.result());
                 }
-            } else if (ar.failed() && load != guarded && ar.cause() instanceof TimeoutException) {
-                // 超时当下就登记屏障：迟到成功的孤儿走 discard，新加载必须等卸载结束。
-                armLateLoad(key, load);
+            } else if (ar.failed() && ar.cause() instanceof TimeoutException) {
+                if (lateLoadArmed.compareAndSet(false, true)) {
+                    armLateLoad(key, load);
+                }
+            }
+            if (deadlineNanos != 0L) {
+                inFlightDeadlines.remove(key, deadlineNanos);
             }
             inFlight.remove(key, placeholder);
             endLoad();

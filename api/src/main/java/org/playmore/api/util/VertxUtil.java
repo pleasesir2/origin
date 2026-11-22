@@ -210,6 +210,14 @@ public class VertxUtil {
     }
 
     /**
+     * 非阻塞点对点请求到裸字符串地址，返回应答 body 的 Future。
+     */
+    public static <T> Future<T> futureRequestEvent(String address, Object message) {
+        return vertx.eventBus().<T>request(address, message, buildRequestOptionsWithTrace())
+                .map(io.vertx.core.eventbus.Message::body);
+    }
+
+    /**
      * 点对点发送无返回结果
      * <p>
      * <b>自动路由</b>：根据 Address.uniqueAddress() 自动决策。

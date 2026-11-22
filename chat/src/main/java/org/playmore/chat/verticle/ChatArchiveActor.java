@@ -17,6 +17,7 @@ import org.playmore.api.verticle.BaseVerticle;
 import org.playmore.api.verticle.eventbus.event.impl.ChatEvent;
 import org.playmore.chat.channel.ChannelKind;
 import org.playmore.chat.channel.ChatCellConfig;
+import org.playmore.chat.owner.ChatCellDirectory;
 import org.playmore.chat.store.ChatArchiveSwitch;
 import org.playmore.common.chat.ChatKeys;
 import org.playmore.common.config.AppConfig;
@@ -73,6 +74,7 @@ public class ChatArchiveActor extends BaseVerticle {
 
     private RedisStreamOps streamOps;
     private MongoClient mongo;
+    private ChatCellDirectory directory;
 
     private String group;
     private int batchSize;
@@ -119,6 +121,7 @@ public class ChatArchiveActor extends BaseVerticle {
 
         streamOps = AppContext.getBean(RedisStreamOps.class);
         mongo = AppContext.getBean(MongoManagerComponent.class).getDefaultClient();
+        directory = AppContext.getBean(ChatCellDirectory.class);
 
         group = AppConfig.getString("chat.archive.group", "arch-cg");
         batchSize = AppConfig.getInt("chat.archive.batch-size", 200);
@@ -251,6 +254,10 @@ public class ChatArchiveActor extends BaseVerticle {
         flushPendingXdel();   // 评审#5：顺带重删「已 ACK 未删」的滞留 entry
         long now = System.currentTimeMillis();
         for (int i = 0; i < cellCount; i++) {
+            if (directory != null && directory.enforce() && !directory.owns(i)) {
+                nextPollAt.put(i, now);
+                continue;
+            }
             if (now < nextPollAt.getOrDefault(i, 0L)) {
                 continue;   // 该 cell 退避中
             }
@@ -286,6 +293,9 @@ public class ChatArchiveActor extends BaseVerticle {
     /** 崩溃接管（XAUTOCLAIM idle > 60s，C4；逐 cell；同样走 in-flight 门闩——评审#8） */
     private void reclaim() {
         for (int i = 0; i < cellCount; i++) {
+            if (directory != null && directory.enforce() && !directory.owns(i)) {
+                continue;
+            }
             final int idx = i;
             if (!inFlight[idx].compareAndSet(false, true)) {
                 continue;   // 在途（consume 或上轮 reclaim），跳过

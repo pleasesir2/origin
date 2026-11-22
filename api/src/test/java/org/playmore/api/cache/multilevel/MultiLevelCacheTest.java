@@ -917,4 +917,82 @@ public class MultiLevelCacheTest {
         assertEquals("v", first.toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS));
         cache.close();
     }
+
+    @Test
+    public void loadTimeoutIncludesRetireBarrierWaitAndNeverOpensOldBarrier() throws Exception {
+        TierSpec<Long, String> lru = TierSpec.lru("lru");
+        Promise<Void> retireGate = Promise.promise();
+        AtomicInteger loads = new AtomicInteger();
+        MultiLevelCache<Long, String> cache = MultiLevelCacheTest.<Long, String>manual("t-barrier-deadline")
+                .addTier(lru)
+                .loadTimeout(Duration.ofMillis(60))
+                .loader(key -> {
+                    loads.incrementAndGet();
+                    return Future.succeededFuture("v" + key);
+                })
+                .unloader((key, value) -> retireGate.future())
+                .build();
+
+        cache.put(1L, "old", lru);
+        assertEquals("old", cache.remove(1L));
+        assertEquals("旧代正在退役，屏障应处于占用态", 1, cache.retiringSize());
+
+        // 新加载在等待旧代退役屏障期间直接命中统一 loadTimeout
+        Future<String> timedOut = cache.get(1L);
+        Throwable err = awaitFailure(timedOut);
+        assertTrue("等待退役屏障超时应返回 TimeoutException，实际: " + err,
+                err instanceof java.util.concurrent.TimeoutException);
+        assertEquals("超时后在途占位应立即释放", 0, cache.inFlightSize());
+        assertEquals("超时只能取消新需求，绝不能强行打开旧代退役屏障", 1, cache.retiringSize());
+        assertEquals("屏障未打开前不得触发 loader", 0, loads.get());
+
+        // 随后旧代卸载完成：已超时取消的新需求不得再拉起 loader，且终态计数恰好归零
+        retireGate.complete();
+        assertEquals(0, loads.get());
+        assertEquals(0, cache.retiringSize());
+
+        // 再次发起新加载：屏障已正常打开，本次加载正常成功
+        String loaded = cache.get(1L).toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        assertEquals("v1", loaded);
+        assertEquals(1, loads.get());
+        assertTrue("终态计数必须恰好归零", cache.awaitInFlight(500));
+        cache.close();
+    }
+
+    @Test
+    public void unifiedLoadDeadlineSpansBarrierAndLoaderAndDiscardsLateLoad() throws Exception {
+        TierSpec<Long, String> lru = TierSpec.lru("lru");
+        Promise<Void> retireGate = Promise.promise();
+        Promise<String> loadGate = Promise.promise();
+        CopyOnWriteArrayList<String> discarded = new CopyOnWriteArrayList<>();
+        MultiLevelCache<Long, String> cache = MultiLevelCacheTest.<Long, String>manual("t-unified-deadline")
+                .addTier(lru)
+                .loadTimeout(Duration.ofMillis(90))
+                .loader(key -> loadGate.future())
+                .unloader((key, value) -> retireGate.future())
+                .discardListener((k, v) -> {
+                    discarded.add(k + ":" + v);
+                    return Future.succeededFuture();
+                })
+                .build();
+
+        cache.put(1L, "old", lru);
+        cache.remove(1L);
+
+        // 占位时刻起算 90ms 统一截止：屏障等待耗去 50ms，loader 再耗 70ms（单独看 70ms < 90ms，但总耗时 120ms > 90ms）
+        Future<String> req = cache.get(1L);
+        Thread.sleep(50);
+        retireGate.complete();
+
+        Throwable err = awaitFailure(req);
+        assertTrue("屏障+加载总耗时超过统一 deadline 应超时失败，实际: " + err,
+                err instanceof java.util.concurrent.TimeoutException);
+
+        // loader 迟到完成：不得沉淀，必须走 discardListener 回收孤儿
+        loadGate.complete("late-orphan");
+        assertNull("迟到结果不得沉淀进缓存", cache.peek(1L));
+        assertEquals(List.of("1:late-orphan"), discarded);
+        assertTrue("终态计数必须恰好释放一次并归零", cache.awaitInFlight(500));
+        cache.close();
+    }
 }

@@ -509,15 +509,22 @@ public final class MapDbWalStore implements AutoCloseable {
     }
 
     /**
-     * 写入 Checkpoint（MongoDB 写入成功后调用，同步版；启动恢复路径用）。
-     * <p>
-     * 标记此前的所有 WAL 记录已安全持久化到 MongoDB。
+     * 同步 Checkpoint。与 {@link #checkpointAsync()} 走同一条写线程门控：
+     * 还有未确认落库的批次时不写 checkpoint、不截断，避免把仍可重放的记录标成已安全。
+     * 等待上限见 {@link WalDurabilityBudget#CHECKPOINT_AWAIT_MS}，短于写入域关闭预算。
      *
-     * @throws IOException 写入失败
+     * @throws IOException 写入失败或未在预算内完成
      */
     public void checkpoint() throws IOException {
-        writer.writeCheckpoint();
-        lastCheckpointMs = System.currentTimeMillis();
+        try {
+            org.playmore.common.util.PmFuture.await(
+                    checkpointAsync(), WalDurabilityBudget.CHECKPOINT_AWAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Exception e) {
+            throw new IOException("WAL checkpoint 未完成", e);
+        }
+        if (hasOutstandingBatches()) {
+            log.warn("[WAL] 同步 checkpoint 被未确认批次门控跳过, outstanding={}", outstandingBatches.size());
+        }
     }
 
     /**

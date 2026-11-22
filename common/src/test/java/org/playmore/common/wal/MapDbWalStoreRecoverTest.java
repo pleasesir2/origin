@@ -6,6 +6,8 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.DataOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -127,6 +129,45 @@ public class MapDbWalStoreRecoverTest {
         store.recover();
 
         assertFalse("全部重放成功后应写 checkpoint", store.checkNeedRecover());
+    }
+
+    @Test
+    public void readSinceLastCheckpoint_截断后仍读到0号段之后的现存段() throws Exception {
+        Path dir = Files.createTempDirectory("playmore-wal-gap-");
+        try {
+            WalRecord record = WalRecord.put(3L, "worldentity:9", new JsonObject().put("hp", 4).encode());
+            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(dir.resolve("entity_wal.2.wal").toFile()))) {
+                record.writeTo(out);
+            }
+            WalReader reader = new WalReader(dir, "entity_wal");
+            List<WalRecord> records = reader.readSinceLastCheckpoint(0);
+            assertEquals(1, records.size());
+            assertEquals("worldentity:9", records.get(0).key());
+        } finally {
+            try (var paths = Files.walk(dir)) {
+                paths.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (IOException ignored) {
+                        // 清理失败不影响断言
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void checkpoint_同步入口同样不绕过未确认批次() throws Exception {
+        long seq = awaitSeq(store.writeAheadBatchAsync(List.of(
+                new MapDbWalStore.PendingWrite("t", 9L, new JsonObject().put("v", "x"), false))));
+        store.checkpoint();
+        assertTrue(store.hasOutstandingBatches());
+        assertTrue(store.checkNeedRecover());
+
+        store.completeBatch(seq);
+        store.checkpoint();
+        assertFalse(store.hasOutstandingBatches());
+        assertFalse(store.checkNeedRecover());
     }
 
     // ==================== checkpoint 水位门控（P0-4） ====================

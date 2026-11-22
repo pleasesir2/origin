@@ -42,7 +42,7 @@ import static org.junit.Assert.fail;
 public class VertxVersionArchTest {
 
     /** 钉死的目标大版本线（回 5.x 时改根 pom 后同步改这里） */
-    private static final String EXPECTED_VERTX_VERSION = "4.5.35";
+    private static final String EXPECTED_VERTX_VERSION = "4.5.36";
 
     /** 5.x-only 类型：迁移后必须不再出现在 classpath。
      * 注意：{@code io.vertx.core.http.PoolOptions} 与

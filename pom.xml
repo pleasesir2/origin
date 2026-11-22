@@ -29,7 +29,7 @@
         <maven.compiler.source>25</maven.compiler.source>
         <maven.compiler.target>25</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <vert.x.version>4.5.35</vert.x.version>
+        <vert.x.version>4.5.36</vert.x.version>
         <lombok.version>1.18.42</lombok.version>
         <log4j-api.version>2.24.3</log4j-api.version>
         <disruptor.version>3.4.4</disruptor.version>
@@ -45,7 +45,7 @@
         <micrometer.version>1.14.4</micrometer.version>
         <auto-service.version>1.1.1</auto-service.version>
         <!-- netty-bom 版本（JDK25 上 Unsafe/JEP 498 告警规避，锁 4.1.x 最新线） -->
-        <netty-bom.version>4.1.139.Final</netty-bom.version>
+        <netty-bom.version>4.1.140.Final</netty-bom.version>
     </properties>
 
     <!--

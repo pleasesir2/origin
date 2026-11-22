@@ -8,6 +8,9 @@ import org.playmore.api.handler.ActorIndependentRpcHandler;
 import org.playmore.api.handler.BaseTypedFutureHandler;
 import org.playmore.chat.channel.ChannelKey;
 import org.playmore.chat.channel.ChannelKind;
+import org.playmore.chat.owner.CellHop;
+import org.playmore.chat.owner.ChatCellDirectory;
+import org.playmore.chat.owner.ChatCellForwarder;
 import org.playmore.chat.rpc.route.ChatHandlerRoutes;
 import org.playmore.chat.store.ChatChannelStore;
 import org.playmore.common.transport.ChatRpcCmd;
@@ -52,6 +55,24 @@ public class ChatHistoryRpcHandler extends BaseTypedFutureHandler<ChatHistoryRq,
         if (cursorInvalid(request.getSinceMid(), request.getBeforeMid())) {
             return ChatHistoryRs.newBuilder()
                     .setCode(GameError.PARAM_ERROR.getCode()).setCk(ck.canonical()).build();
+        }
+        ChatCellDirectory directory = AppContext.getBean(ChatCellDirectory.class);
+        if (directory.enforce() && request.getBeforeMid() <= 0) {
+            int cell = directory.cellOf(ck);
+            if (!directory.owns(cell)) {
+                if (CellHop.hopped(request)) {
+                    return ChatHistoryRs.newBuilder()
+                            .setCode(GameError.CHAT_CHANNEL_REBUILDING.getCode())
+                            .setCk(ck.canonical()).build();
+                }
+                int owner = directory.ownerOf(cell);
+                if (owner <= 0 || owner == directory.self()) {
+                    return ChatHistoryRs.newBuilder()
+                            .setCode(GameError.CHAT_CHANNEL_REBUILDING.getCode())
+                            .setCk(ck.canonical()).build();
+                }
+                return PmFuture.await(AppContext.getBean(ChatCellForwarder.class).history(request, owner));
+            }
         }
         int limit = Math.clamp(request.getLimit(), 1, 50);
         try {

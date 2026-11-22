@@ -45,6 +45,7 @@ public class ChatDataComponent implements ComponentLifecycle {
     public void start() {
         // D6：cell 数一致性校验（不一致即 fail-fast，拒绝带病运行）
         ChatCellConfig.verifyOrFailFast(AppContext.getBean(RedisManagerComponent.class));
+        AppContext.getBean(org.playmore.chat.owner.ChatCellDirectory.class).start();
         // D5：归档开关组合预检（非法组合提前在启动日志留痕；归一逻辑见 ChatArchiveSwitch）
         boolean master = ChatArchiveSwitch.consumeEnabled();
         boolean produce = AppConfig.getBoolean("chat.archive.produce-enabled", master);
@@ -78,8 +79,10 @@ public class ChatDataComponent implements ComponentLifecycle {
     @Override
     public void stop() {
         if (deploymentId == null) {
+            AppContext.getBean(org.playmore.chat.owner.ChatCellDirectory.class).stop();
             return;
         }
+        AppContext.getBean(org.playmore.chat.owner.ChatCellDirectory.class).stop();
         // 优雅停服：先排空 chat:arch（Actor 侧同步消费至清空），保证停服后 Mongo 数据完整
         //（备份/迁移窗口干净；排空失败或残留由重启后 XAUTOCLAIM 接管，至少一次不丢）
         drainArchive();

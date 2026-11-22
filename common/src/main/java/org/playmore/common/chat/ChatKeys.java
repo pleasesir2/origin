@@ -90,6 +90,16 @@ public final class ChatKeys {
         return cellEnabled ? "chat:{c" + cell + "}:arch" : "chat:arch";
     }
 
+    /** 在线 chat 节点心跳（field = serverId，value = 过期时间毫秒）。不带 hash tag，全节点共读。 */
+    public static final String NODES = "chat:nodes";
+
+    /**
+     * cell 写者围栏。与该 cell 的频道 key 同 slot，发布批写 Lua 在写入前比对。
+     */
+    public static String fence(int cell) {
+        return "chat:{c" + cell + "}:fence";
+    }
+
     /** 频道 mid 重建单飞锁（D7；legacy 布局此前未实现，无旧 key 需兼容） */
     public static String rebuildLock(String ck, int cells, boolean cellEnabled) {
         return cellEnabled

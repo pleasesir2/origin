@@ -37,7 +37,7 @@ public class GameBootstrap {
                     .metricsServiceName("game")
                     .metricsInstanceId(serverId)
                     .beforeStopCallback(GameShutdownNotifier::notifyGameOffline)
-                    .shutdownTimeoutSeconds(15)
+                    .shutdownTimeoutSeconds((int) (org.playmore.common.wal.WalDurabilityBudget.VERTX_CLOSE_MS / 1000L))
                     .start();
         } catch (Exception ex) {
             log.error("GameBootstrap start error", ex);

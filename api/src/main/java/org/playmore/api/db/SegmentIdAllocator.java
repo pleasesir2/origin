@@ -1,6 +1,7 @@
 package org.playmore.api.db;
 
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import org.playmore.common.util.PmFuture;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.mongo.FindOptions;
@@ -21,17 +22,12 @@ import lombok.extern.log4j.Log4j2;
  *   <li><b>代价</b>：进程重启会丢弃当前段未用完的 id（id 不连续，但仍唯一递增），业务可接受</li>
  * </ul>
  * <p>
- * <b>线程模型（两套 API，勿混用）</b>：
+ * <b>线程模型（统一 {@link #nextAsync()} 状态机）</b>：
  * <ul>
- *   <li>{@link #next()}：同步形态，{@code synchronized} + {@link Future#await}，
- *       <b>含持锁挂起</b>（段耗尽时持 monitor 等 DB，其它竞争者非感知阻塞），
- *       仅可在虚拟线程上下文、且无并发竞争压力的场景使用，
- *       <b>禁止在 Future 回调链中调用</b>（回调 context 不保证是虚拟线程，await 可能直接抛异常）；</li>
- *   <li>{@link #nextAsync()}：异步形态（doc/refactor/43 §6.1），零阻塞、零持锁挂起，
- *       可在任意线程 / Future 回调链中调用，是 loader 场景的唯一合法形态。</li>
+ *   <li>所有入口（{@link #next()} 与 {@link #nextAsync()}）统一走同一套单飞状态机；</li>
+ *   <li>{@code fetchLock} 内只做纯内存段游标判断与单飞 {@link Promise} 发布，<b>绝不发起 IO 或 await</b>；</li>
+ *   <li>DB 调用与 {@code Promise.complete/fail} 一律在锁外完成，消除同 Vert.x Context 下持锁挂起导致的死锁。</li>
  * </ul>
- * 同一实例上 {@code next()} 与 {@code nextAsync()} 混用会产生字段数据竞争（前者持 this-monitor、
- * 后者持 {@code fetchLock}），调用方必须整体二选一。
  *
  * @author playmore
  */
@@ -48,9 +44,9 @@ public class SegmentIdAllocator {
     /** 下一个待分配 id */
     private long currentId = 1L;
 
-    /** 在途段领取 Future（同一时刻最多一个领取动作在飞，替代 synchronized 的段领取临界区）。 */
-    private volatile Future<Void> fetching;
-    /** 只保护「本地计数器读写 + 是否发起领取」的纯内存临界区（纳秒级，绝不含挂起）。 */
+    /** 在途段领取 Future（同一时刻最多一个领取动作在飞）。 */
+    private Future<Void> fetching;
+    /** 只保护「本地计数器读写 + 单飞 Promise 发布/清理」的纯内存临界区（纳秒级，锁内无 IO/await）。 */
     private final Object fetchLock = new Object();
 
     /**
@@ -67,77 +63,105 @@ public class SegmentIdAllocator {
     }
 
     /**
-     * 分配下一个 id（阻塞，需在虚拟线程上下文调用）。
-     * <p>
-     * ⚠️ <b>含持锁挂起</b>：段耗尽时持 monitor 等待 DB 应答，其它并发调用者在 monitor 上
-     * 非感知阻塞（占 TaskQueue 名额）。禁止在 Future 回调链 / loader 中调用，
-     * 异步场景一律改用 {@link #nextAsync()}（doc/refactor/43 §3.3 硬契约）。
+     * 分配下一个 id（需在虚拟线程上下文调用，内部委托 {@link #nextAsync()} 状态机，无持锁挂起）。
      *
      * @return 全局唯一、单调递增的 id
      */
-    public synchronized long next() {
-        if (currentId > currentMax) {
-            fetchNextSegment();
-        }
-        return currentId++;
+    public long next() {
+        return PmFuture.await(nextAsync());
     }
 
     /**
      * 异步分配下一个 id（零阻塞，可在任意线程 / Future 回调链中调用）。
      * <p>
-     * 本地段未耗尽时直接返回已完成 Future（零 IO）；耗尽时挂到在途领取 Future 上，
-     * 领取完成后递归取号（极端并发下可能再次耗尽 → 递归重试，{@code compose} 为异步续体无栈溢出风险）。
+     * 本地段未耗尽时直接返回已完成 Future（零 IO）；耗尽时锁内仅发布单飞 {@link Promise}，
+     * 锁外发起 DB 领取并完成 Promise，领取完成后递归取号（极端并发下再次耗尽则自动续领下一段）。
      *
      * @return 全局唯一、单调递增的 id
      */
     public Future<Long> nextAsync() {
-        synchronized (fetchLock) {                    // 纯内存临界区（纳秒级，绝不含挂起）
+        Promise<Void> toStart = null;
+        Future<Void> waitFuture;
+        long prevMax = 0L;
+        synchronized (fetchLock) {
             if (currentId <= currentMax) {
                 return Future.succeededFuture(currentId++);
             }
             if (fetching == null) {
-                fetching = doFetchSegment().onComplete(ar -> {
-                    synchronized (fetchLock) {
+                toStart = Promise.promise();
+                fetching = toStart.future();
+                prevMax = currentMax;
+            }
+            waitFuture = fetching;
+        }
+        if (toStart != null) {
+            startSegmentFetch(toStart, prevMax);
+        }
+        return waitFuture.compose(v -> nextAsync());
+    }
+
+    /**
+     * 锁外发起号段领取并在锁外驱动单飞 Promise 完成（支持同步立即完成、异步完成、异常与迟到防护）。
+     */
+    private void startSegmentFetch(Promise<Void> promise, long prevMax) {
+        final Future<JsonObject> dbFuture;
+        try {
+            dbFuture = client.findOneAndUpdateWithOptions(
+                    collection, buildSegmentQuery(), buildSegmentUpdate(),
+                    new FindOptions(), buildSegmentOptions());
+            if (dbFuture == null) {
+                throw new IllegalStateException("findOneAndUpdateWithOptions returned null Future, counter=" + counterKey);
+            }
+        } catch (Throwable t) {
+            synchronized (fetchLock) {
+                if (fetching == promise.future()) {
+                    fetching = null;
+                }
+            }
+            promise.fail(t);
+            return;
+        }
+
+        dbFuture.onComplete(ar -> {
+            if (ar.failed()) {
+                synchronized (fetchLock) {
+                    if (fetching == promise.future()) {
                         fetching = null;
                     }
-                });
+                }
+                promise.fail(ar.cause());
+                return;
             }
-            Future<Void> inFlight = fetching;
-            // 领取完成后递归取号（此时本地段已刷新；极端并发下可能再次耗尽 → 递归重试）
-            return inFlight.compose(v -> nextAsync());
-        }
-    }
-
-    /**
-     * 原子领取下一段 id（阻塞，由 {@link #next()} 调用）。
-     */
-    private void fetchNextSegment() {
-        JsonObject doc = PmFuture.await(client.findOneAndUpdateWithOptions(
-                collection, buildSegmentQuery(), buildSegmentUpdate(),
-                new FindOptions(), buildSegmentOptions()));
-
-        long newMax = doc == null ? step : doc.getLong("seq", step);
-        this.currentMax = newMax;
-        this.currentId = newMax - step + 1;
-        log.info("领取号段, counter: {}, range: [{}, {}]", counterKey, currentId, currentMax);
-    }
-
-    /**
-     * 异步领取下一段（由 {@link #nextAsync()} 调用），全程 Future 链无阻塞。
-     */
-    private Future<Void> doFetchSegment() {
-        return client.findOneAndUpdateWithOptions(
-                        collection, buildSegmentQuery(), buildSegmentUpdate(),
-                        new FindOptions(), buildSegmentOptions())
-                .map(doc -> {
-                    long newMax = doc == null ? step : doc.getLong("seq", step);
-                    synchronized (fetchLock) {
+            JsonObject doc = ar.result();
+            Long seqVal = doc == null ? null : doc.getLong("seq");
+            long newMax = seqVal == null ? prevMax + step : seqVal.longValue();
+            long newStart = newMax - step + 1;
+            Throwable invalid = null;
+            long logStart = 0L;
+            long logMax = 0L;
+            synchronized (fetchLock) {
+                if (fetching == promise.future()) {
+                    fetching = null;
+                    if (newMax <= currentMax || newStart <= 0L) {
+                        invalid = new IllegalStateException("非法或回退号段响应, counter=" + counterKey
+                                + ", currentMax=" + currentMax + ", newMax=" + newMax + ", step=" + step);
+                    } else {
+                        this.currentId = Math.max(this.currentId, newStart);
                         this.currentMax = newMax;
-                        this.currentId = newMax - step + 1;
+                        logStart = this.currentId;
+                        logMax = this.currentMax;
                     }
-                    log.info("领取号段, counter: {}, range: [{}, {}]", counterKey, currentId, currentMax);
-                    return null;
-                });
+                }
+            }
+            if (invalid != null) {
+                promise.fail(invalid);
+                return;
+            }
+            if (logMax > 0L) {
+                log.info("领取号段, counter: {}, range: [{}, {}]", counterKey, logStart, logMax);
+            }
+            promise.complete();
+        });
     }
 
     private JsonObject buildSegmentQuery() {

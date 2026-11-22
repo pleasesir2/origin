@@ -2351,6 +2351,12 @@ public class ProtocolIdCodeGenerator {
         sb.append("                .setCmdId(cmdId)\n");
         sb.append("                .setRoleId(roleId);\n");
         sb.append("        TransportBody.write(builder, rq);\n");
+        sb.append("        com.google.protobuf.Descriptors.FieldDescriptor route =\n");
+        sb.append("                rq.getDescriptorForType().findFieldByName(\"route_meta\");\n");
+        sb.append("        if (route != null && rq.hasField(route)\n");
+        sb.append("                && rq.getField(route) instanceof org.playmore.common.transport.proto.RpcRouteMeta meta) {\n");
+        sb.append("            builder.setRouteMeta(meta);\n");
+        sb.append("        }\n");
         sb.append("        return builder.build();\n");
         sb.append("    }\n\n");
         sb.append("    private static <Rs extends Message> Rs parseBody(RpcResponse rpcRs, Parser<Rs> parser) {\n");

@@ -19,6 +19,8 @@ import org.playmore.api.redis.RedisScriptCache;
 import org.playmore.api.redis.RedisStreamOps;
 import org.playmore.chat.channel.ChannelKey;
 import org.playmore.chat.channel.ChannelKind;
+import org.playmore.chat.owner.ChatCellDirectory;
+import org.playmore.chat.owner.ChatPublishCoalescer;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.ChatMetric;
 
@@ -29,6 +31,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 频道热态读写（doc/refactor/44 §7.1 / §7.2 —— Redis 是热态唯一真相源，chat 无本地状态）。
@@ -75,6 +78,13 @@ public class ChatChannelStore {
     /** chat_mark_read.lua 脚本文本（首用时加载，doc/49 D10） */
     private volatile String markReadLua;
 
+    /** chat_publish_batch.lua 脚本文本 */
+    private volatile String batchLua;
+
+    private final ChatCellDirectory directory;
+    private final ChatPublishCoalescer coalescer;
+    private final ConcurrentHashMap<String, ChatHotWindow> hotWindows = new ConcurrentHashMap<>();
+
     /**
      * 本地只读水位缓存（C5 / D9：Caffeine 有界化）。
      * <p>
@@ -92,13 +102,16 @@ public class ChatChannelStore {
     public ChatChannelStore(RedisManagerComponent redis, RedisScriptCache scripts,
                             RedisStreamOps streamOps, MongoManagerComponent mongo,
                             ChatMidRepairService midRepair,
-                            ChatHotWindowRestorer hotWindowRestorer) {
+                            ChatHotWindowRestorer hotWindowRestorer,
+                            ChatCellDirectory directory) {
         this.redis = redis;
         this.scripts = scripts;
         this.streamOps = streamOps;
         this.mongo = mongo;
         this.midRepair = midRepair;
         this.hotWindowRestorer = hotWindowRestorer;
+        this.directory = directory;
+        this.coalescer = new ChatPublishCoalescer(this, directory);
         MetricsManager.gauge(ChatMetric.CACHE_LOCAL_SIZE, localMidCache, c -> (double) c.estimatedSize());
     }
 
@@ -123,7 +136,16 @@ public class ChatChannelStore {
                 : guard(roleId, kind);                          // 返回非 null 即已被拒
         return guarded.compose(rejected -> rejected != null
                 ? Future.succeededFuture(rejected)
-                : publishInternal(ck, rq, uid, false));
+                : localPublish(ck, rq, uid));
+    }
+
+    private Future<PublishOutcome> localPublish(ChannelKey ck,
+                                                org.playmore.common.transport.proto.ChatPublishRq rq,
+                                                long uid) {
+        if (directory.enforce() && directory.owns(directory.cellOf(ck))) {
+            return coalescer.submit(ck, rq, uid);
+        }
+        return publishInternal(ck, rq, uid, false);
     }
 
     /**
@@ -225,7 +247,10 @@ public class ChatChannelStore {
                 MetricsManager.increment(ChatMetric.ARCHIVE_PRODUCE_SKIPPED, "kind", ck.kind().code());
             }
             return switch ((int) status) {
-                case 1 -> Future.succeededFuture(PublishOutcome.ok(mid));
+                case 1 -> {
+                    remember(ck, rq, uid, mid, System.currentTimeMillis());
+                    yield Future.succeededFuture(PublishOutcome.ok(mid));
+                }
                 case 0 -> Future.succeededFuture(PublishOutcome.duplicate(mid));
                 case -1 -> Future.succeededFuture(PublishOutcome.rejected(GameError.CHAT_FORBIDDEN));
                 case -2 -> Future.succeededFuture(PublishOutcome.rateLimited(mid));
@@ -279,6 +304,148 @@ public class ChatChannelStore {
         public enum Status {OK, DUPLICATE, REJECTED}
     }
 
+    /**
+     * 同一频道的一批发言一次 Lua。调用方已按频道分组。
+     */
+    public Future<Void> flushCoalesced(ChannelKey ck, List<ChatPublishCoalescer.Pending> members) {
+        int cell = directory.cellOf(ck);
+        String token = directory.token(cell);
+        if (!directory.owns(cell) || token == null || token.isEmpty()) {
+            PublishOutcome rejected = PublishOutcome.rejected(GameError.CHAT_CHANNEL_REBUILDING);
+            for (ChatPublishCoalescer.Pending pending : members) {
+                pending.promise.tryComplete(rejected);
+            }
+            return Future.succeededFuture();
+        }
+        return evalBatch(ck, members, token, false);
+    }
+
+    private Future<Void> evalBatch(ChannelKey ck, List<ChatPublishCoalescer.Pending> members,
+                                   String token, boolean retried) {
+        ChannelKind kind = ck.kind();
+        long now = System.currentTimeMillis();
+        long metaTtl = kind.retainSeconds() > 0
+                ? kind.retainSeconds() * 1000L + META_TTL_BUFFER_MS
+                : META_TTL_BUFFER_MS;
+        String archiveFlag = (kind.archived() && ChatArchiveSwitch.produceEnabled()) ? "1" : "0";
+        String isPrivate = kind == ChannelKind.PRIVATE ? "1" : "0";
+        List<String> keys = new ArrayList<>(4 + members.size());
+        keys.add(ck.metaKey());
+        keys.add(ck.streamKey());
+        keys.add("1".equals(archiveFlag) ? ck.archiveKey() : ck.metaKey());
+        keys.add(ChatKeys.fence(directory.cellOf(ck)));
+        List<String> argv = new ArrayList<>(10 + members.size() * 9);
+        argv.add(String.valueOf(members.size()));
+        argv.add(String.valueOf(now));
+        argv.add(String.valueOf(kind.hotSize()));
+        argv.add(String.valueOf(metaTtl));
+        argv.add(String.valueOf(IDEM_TTL_MS));
+        argv.add(ck.canonical());
+        argv.add(archiveFlag);
+        argv.add(String.valueOf(ChatArchiveSwitch.maxStreamLen()));
+        argv.add(isPrivate);
+        argv.add(token);
+        for (ChatPublishCoalescer.Pending pending : members) {
+            long roleId = pending.rq.getSender().getRoleId();
+            String clientMsgId = pending.rq.getClientMsgId().isEmpty()
+                    ? "u" + pending.uid
+                    : pending.rq.getClientMsgId();
+            keys.add(ck.idemKey(roleId, clientMsgId));
+            int side = kind == ChannelKind.PRIVATE ? ck.sideOf(roleId) : 0;
+            argv.add(String.valueOf(roleId));
+            argv.add(pending.rq.getContent());
+            argv.add(String.valueOf(pending.rq.getMsgType()));
+            argv.add(pending.rq.getExtra().isEmpty() ? "{}" : pending.rq.getExtra());
+            argv.add(String.valueOf(pending.uid));
+            argv.add(String.valueOf(side));
+            argv.add(pending.rq.getSender().getName());
+            argv.add(pending.rq.getSender().getPortrait());
+            argv.add(String.valueOf(pending.rq.getSender().getFrame()));
+        }
+        return scripts.eval(batchLua(), keys, argv).compose(resp -> {
+            if (resp == null || resp.size() == 0) {
+                return Future.failedFuture("chat_publish_batch.lua 空返回");
+            }
+            long head = resp.get(0).toLong();
+            if (resp.size() == 1 && head == -3) {
+                MetricsManager.increment(ChatMetric.LEASE_ACQUIRE, "result", "fenced");
+                completeAll(members, PublishOutcome.rejected(GameError.CHAT_CHANNEL_REBUILDING));
+                return Future.succeededFuture();
+            }
+            if (resp.size() == 1 && head == -4) {
+                if (retried) {
+                    completeAll(members, PublishOutcome.rejected(GameError.CHAT_CHANNEL_REBUILDING));
+                    return Future.succeededFuture();
+                }
+                return midRepair.ensureBaseline(ck)
+                        .compose(ignored -> evalBatch(ck, members, token, true))
+                        .recover(t -> {
+                            completeAll(members, PublishOutcome.rejected(GameError.CHAT_CHANNEL_REBUILDING));
+                            return Future.<Void>succeededFuture();
+                        });
+            }
+            int index = 0;
+            for (ChatPublishCoalescer.Pending pending : members) {
+                if (index + 2 >= resp.size()) {
+                    pending.promise.tryFail("chat_publish_batch.lua 返回截断");
+                    continue;
+                }
+                int status = resp.get(index).toLong().intValue();
+                long mid = resp.get(index + 1).toLong();
+                int archived = resp.get(index + 2).toLong().intValue();
+                index += 3;
+                if (archived == 2) {
+                    MetricsManager.increment(ChatMetric.ARCHIVE_PRODUCE_SKIPPED, "kind", ck.kind().code());
+                }
+                if (status == 1) {
+                    remember(ck, pending.rq, pending.uid, mid, now);
+                    pending.promise.tryComplete(PublishOutcome.ok(mid));
+                } else if (status == 0) {
+                    pending.promise.tryComplete(PublishOutcome.duplicate(mid));
+                } else {
+                    pending.promise.tryComplete(PublishOutcome.rejected(GameError.SERVER_EXCEPTION));
+                }
+            }
+            return Future.succeededFuture();
+        }).onFailure(t -> {
+            MetricsManager.increment(ChatMetric.REDIS_ERROR, "op", "publish_batch");
+            log.error("[publish-batch] Lua 执行失败 ck={}", ck, t);
+        });
+    }
+
+    private static void completeAll(List<ChatPublishCoalescer.Pending> members, PublishOutcome outcome) {
+        for (ChatPublishCoalescer.Pending pending : members) {
+            pending.promise.tryComplete(outcome);
+        }
+    }
+
+    private void remember(ChannelKey ck, org.playmore.common.transport.proto.ChatPublishRq rq,
+                          long uid, long mid, long now) {
+        if (!directory.enforce() || !directory.owns(directory.cellOf(ck))) {
+            return;
+        }
+        String extra = rq.getExtra().isEmpty() ? "{}" : rq.getExtra();
+        hotWindow(ck).append(new ChatMsgData(mid, uid, rq.getSender().getRoleId(),
+                rq.getSender().getName(), rq.getContent(), rq.getMsgType(), extra, now));
+    }
+
+    private ChatHotWindow hotWindow(ChannelKey ck) {
+        return hotWindows.computeIfAbsent(ck.canonical(), key -> new ChatHotWindow(ck.kind().hotSize()));
+    }
+
+    private String batchLua() {
+        String lua = batchLua;
+        if (lua == null) {
+            synchronized (this) {
+                if (batchLua == null) {
+                    batchLua = loadLua("chat_publish_batch.lua");
+                }
+                lua = batchLua;
+            }
+        }
+        return lua;
+    }
+
     // ======================== 读路径（§7.2 + 评审#1 冷回源修复） ========================
 
     /**
@@ -315,9 +482,41 @@ public class ChatChannelStore {
                         log.error("[history] 向前翻页 Mongo 查询失败（传播）ck={}, beforeMid={}", ck, beforeMid, t);
                     });
         }
+        if (directory.enforce() && directory.owns(directory.cellOf(ck))) {
+            ChatHotWindow window = hotWindows.get(ck.canonical());
+            if (window != null) {
+                HistoryResult local = window.page(sinceMid, limit);
+                if (local != null) {
+                    if (sinceMid > 0 || local.msgs().size() >= limit || local.oldestMid() <= 0) {
+                        MetricsManager.record(ChatMetric.HISTORY_DURATION,
+                                java.time.Duration.ofMillis(System.currentTimeMillis() - start),
+                                "source", "local");
+                        return Future.succeededFuture(local);
+                    }
+                    int fill = limit - local.msgs().size();
+                    return mongoBefore(ck, local.oldestMid(), fill)
+                            .otherwise(t -> {
+                                MetricsManager.increment(ChatMetric.MONGO_ERROR, "op", "history_mongo_fill");
+                                return List.of();
+                            })
+                            .map(cold -> {
+                                HistoryResult merged = mergeHistory(cold, local.msgs(), limit, sinceMid);
+                                boolean moreEarlier = cold.size() >= fill;
+                                return new HistoryResult(merged.msgs(), moreEarlier || merged.hasMore(),
+                                        merged.oldestMid(), merged.latestMid());
+                            })
+                            .onSuccess(r -> MetricsManager.record(ChatMetric.HISTORY_DURATION,
+                                    java.time.Duration.ofMillis(System.currentTimeMillis() - start),
+                                    "source", "local"));
+                }
+            }
+        }
         return streamOps.xrevrange(ck.streamKey(), Math.max(limit, ck.kind().hotSize()))
                 .compose(entries -> {
                     List<ChatMsgData> hot = parseEntries(entries);
+                    if (directory.enforce() && directory.owns(directory.cellOf(ck))) {
+                        hotWindow(ck).seed(hot);
+                    }
                     List<ChatMsgData> filtered = new ArrayList<>();
                     for (ChatMsgData m : hot) {
                         if (sinceMid <= 0 || m.mid() > sinceMid) {

@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 /**
  * WAL 读取器 —— 从 WAL 文件中顺序读取记录，支持 replay
@@ -54,23 +55,45 @@ public class WalReader {
      */
     public List<WalRecord> readAll(int startFileIndex, Predicate<WalRecord> filter) {
         List<WalRecord> records = new ArrayList<>();
-        int fileIndex = Math.max(startFileIndex, 0);
-
-        while (true) {
-            Path walFile = walFilePath(fileIndex);
-            if (!Files.exists(walFile)) {
-                break;
-            }
-            List<WalRecord> fileRecords = readFile(walFile);
+        // 截断后 0 号段可能已经不在，中间也可能有空洞。按目录里真实存在的段号升序读，
+        // 不能从 start 起碰到第一个缺失文件就停。
+        for (int fileIndex : segmentIndicesFrom(Math.max(startFileIndex, 0))) {
+            List<WalRecord> fileRecords = readFile(walFilePath(fileIndex));
             for (WalRecord record : fileRecords) {
                 if (filter.test(record)) {
                     records.add(record);
                 }
             }
-            fileIndex++;
         }
-
         return records;
+    }
+
+    /** 目录中 {@code prefix.index.wal} 且 index &gt;= start 的段号，升序。 */
+    private int[] segmentIndicesFrom(int start) {
+        if (!Files.isDirectory(walDir)) {
+            return new int[0];
+        }
+        String dot = ".";
+        String suffix = ".wal";
+        try (Stream<Path> files = Files.list(walDir)) {
+            return files
+                    .map(path -> path.getFileName().toString())
+                    .filter(name -> name.startsWith(prefix + dot) && name.endsWith(suffix))
+                    .map(name -> name.substring(prefix.length() + 1, name.length() - suffix.length()))
+                    .mapToInt(text -> {
+                        try {
+                            return Integer.parseInt(text);
+                        } catch (NumberFormatException e) {
+                            return -1;
+                        }
+                    })
+                    .filter(index -> index >= start)
+                    .sorted()
+                    .toArray();
+        } catch (IOException e) {
+            log.warn("列举 WAL 段失败, dir={}, error={}", walDir, e.getMessage());
+            return new int[0];
+        }
     }
 
     /**

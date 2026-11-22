@@ -163,21 +163,90 @@ public class EtcdServiceRegistry {
     private final ConcurrentHashMap<String, ConcurrentHashMap<NodeKey, ServiceInstance>> instanceCache = new ConcurrentHashMap<>();
 
     /**
-     * Watch 任务描述（对账循环与重连复用）。
-     *
-     * @param serverType 服务类型（etcd 短名，如 "game"）
-     * @param group      服务分组；null 表示整 serverType 级 Watch（跨所有 group）
-     * @param listener   节点变更回调
+     * 一条 Watch 的代际与重连单飞。
+     * <p>
+     * {@code onNext} 不读本对象。断流回调只做一次代际读取和一次 CAS。
+     * 每条 {@link WatchTask} 独占一份，不同 serverType / group 互不共享。
+     * <p>
+     * 替换顺序不可打乱：{@link #replace()} → 关闭旧 Watcher → {@link #disarm()} → 建立新 Watch。
+     * 代际先推进，{@code close()} 同步回调的旧 {@code onCompleted} 进不了下一条链；
+     * 单飞先解除，新流若在 {@code watch()} 返回前结束仍能再次武装。
+     * 用布尔量包住 {@code close()} 挡不住迟到回调（与 KeepAlive 代际同一类 jetcd 行为）。
      */
-    private record WatchTask(String serverType, String group, NodeChangeListener listener) {
+    static final class WatchGeneration {
+        private final AtomicLong epoch = new AtomicLong();
+        private final AtomicBoolean reconnecting = new AtomicBoolean();
+
+        long current() {
+            return epoch.get();
+        }
+
+        boolean isCurrent(long observed) {
+            return epoch.get() == observed;
+        }
+
+        /** 抢占重连链。已有链在飞时返回 false。 */
+        boolean tryArm() {
+            return reconnecting.compareAndSet(false, true);
+        }
+
+        /**
+         * 断流是否应启动重连。先看代际再 CAS：旧代际不会抢走当前链。
+         */
+        boolean acceptTerminal(long observed) {
+            return isCurrent(observed) && tryArm();
+        }
+
+        /** @return 新监听器必须捕获的代际 */
+        long replace() {
+            return epoch.incrementAndGet();
+        }
+
+        void disarm() {
+            reconnecting.set(false);
+        }
+    }
+
+    /**
+     * Watch 任务描述（对账循环与重连复用）。
+     * <p>
+     * 代际挂在任务上，而不是注册中心的全局计数：Watch 是多条流，KeepAlive 才是单流。
+     */
+    private static final class WatchTask {
+        private final String serverType;
+        private final String group;
+        private final NodeChangeListener listener;
+        private final WatchGeneration generation = new WatchGeneration();
+
+        private WatchTask(String serverType, String group, NodeChangeListener listener) {
+            this.serverType = serverType;
+            this.group = group;
+            this.listener = listener;
+        }
+
+        private String serverType() {
+            return serverType;
+        }
+
+        private String group() {
+            return group;
+        }
+
+        private NodeChangeListener listener() {
+            return listener;
+        }
+
+        private WatchGeneration generation() {
+            return generation;
+        }
 
         /** etcd 前缀：group 为 null 时监听整个 serverType */
-        String prefix(String namespace) {
+        private String prefix(String namespace) {
             return namespace + "/services/" + serverType + "/" + (group != null ? group + "/" : "");
         }
 
         /** watchers / watchTasks 的 key */
-        String watchKey() {
+        private String watchKey() {
             return group != null ? serverType + "/" + group : serverType;
         }
     }
@@ -404,8 +473,9 @@ public class EtcdServiceRegistry {
             return false;
         }
 
-        // Step 2: Watch 增量
+        // Step 2: Watch 增量。监听器捕获此刻的代际；此后 replace() 会使这份回调失效。
         try {
+            long watchEpoch = task.generation().current();
             Watch.Watcher watcher = etcdClient.getWatchClient().watch(
                     prefixKey,
                     WatchOption.builder().isPrefix(true).build(),
@@ -422,14 +492,12 @@ public class EtcdServiceRegistry {
 
                         @Override
                         public void onError(Throwable throwable) {
-                            log.error("etcd Watch 异常, watchKey={}, e: ", watchKey, throwable);
-                            scheduleWatchReconnect(task, 1);
+                            onWatchLost(task, watchEpoch, throwable);
                         }
 
                         @Override
                         public void onCompleted() {
-                            log.info("etcd Watch 结束, watchKey={}", watchKey);
-                            scheduleWatchReconnect(task, 1);
+                            onWatchLost(task, watchEpoch, null);
                         }
                     }
             );
@@ -595,10 +663,27 @@ public class EtcdServiceRegistry {
     // ======================== Watch 自恢复 ========================
 
     /**
-     * 指数退避重连 Watch（<b>无限重试</b>，仅告警降频）
+     * Watch 断流（异常或正常结束）。旧代际、已关闭、以及同一次断线上的重复回调都忽略。
+     *
+     * @param error 异常；流正常结束时为 null
+     */
+    private void onWatchLost(WatchTask task, long epoch, Throwable error) {
+        if (closed.get() || !task.generation().acceptTerminal(epoch)) {
+            return;
+        }
+        if (error != null) {
+            log.error("etcd Watch 异常, watchKey={}, e: ", task.watchKey(), error);
+        } else {
+            log.info("etcd Watch 结束, watchKey={}", task.watchKey());
+        }
+        launchWatchReconnect(task, 1);
+    }
+
+    /**
+     * 指数退避重连 Watch（<b>无限重试</b>，仅告警降频）。
      * <p>
-     * Watch 断线后自动重连，重连时先「全量拉取 + 对账」再挂增量 Watcher，
-     * 确保不遗漏断线期间的节点变更、也不残留幽灵节点。
+     * 同一条 Watch 同时只有一条重连链。全量拉取失败或建连失败时由本方法接着排下一轮；
+     * 断流入口是 {@link #onWatchLost}，它已经占住链，不经过这里，避免二次 CAS 把重连丢掉。
      * <p>
      * 退避策略：1s, 2s, 4s, 8s, 16s, 30s, 30s...（封顶 30s，永不放弃）。
      * 连续失败越过 {@link #FAILURE_ALERT_THRESHOLD} 次后按
@@ -609,6 +694,21 @@ public class EtcdServiceRegistry {
      */
     private void scheduleWatchReconnect(WatchTask task, int attempt) {
         if (closed.get()) {
+            log.info("etcd Registry 已关闭, 跳过 Watch 重连, watchKey={}", task.watchKey());
+            return;
+        }
+        if (!task.generation().tryArm()) {
+            return;
+        }
+        launchWatchReconnect(task, attempt);
+    }
+
+    /**
+     * 调用方已经占住重连链。苏醒后的顺序见 {@link WatchGeneration}。
+     */
+    private void launchWatchReconnect(WatchTask task, int attempt) {
+        if (closed.get()) {
+            task.generation().disarm();
             log.info("etcd Registry 已关闭, 跳过 Watch 重连, watchKey={}", task.watchKey());
             return;
         }
@@ -627,27 +727,42 @@ public class EtcdServiceRegistry {
         }
 
         Thread.ofVirtual().name("etcd-watch-reconnect-" + serverType).start(() -> {
-            if (!sleepQuietly(delayMs) || closed.get()) {
-                return;
-            }
-
-            // 关闭旧 watcher，避免同前缀重复监听
-            Watch.Watcher oldWatcher = watchers.remove(task.watchKey());
-            if (oldWatcher != null) {
-                try {
-                    oldWatcher.close();
-                } catch (Exception ignored) {
+            boolean replaced = false;
+            try {
+                if (!sleepQuietly(delayMs) || closed.get()) {
+                    return;
+                }
+                // 先作废旧监听器，再关 Watcher：close() 同步 onCompleted 读到的已是下一代际。
+                retireWatcher(task);
+                replaced = true;
+                // 解除单飞必须在 tryWatch 之前，新流当场结束才能再武装。
+                task.generation().disarm();
+                if (tryWatch(task)) {
+                    log.info("etcd Watch 重连成功, watchKey={}, attempt={}", task.watchKey(), attempt);
+                    MetricsManager.increment(EtcdMetric.WATCH_RECONNECT_SUCCESS, "serverType", serverType);
+                } else {
+                    MetricsManager.increment(EtcdMetric.WATCH_RECONNECT_FAILURE, "serverType", serverType);
+                    scheduleWatchReconnect(task, attempt + 1);
+                }
+            } finally {
+                if (!replaced) {
+                    task.generation().disarm();
                 }
             }
-
-            if (tryWatch(task)) {
-                log.info("etcd Watch 重连成功, watchKey={}, attempt={}", task.watchKey(), attempt);
-                MetricsManager.increment(EtcdMetric.WATCH_RECONNECT_SUCCESS, "serverType", serverType);
-            } else {
-                MetricsManager.increment(EtcdMetric.WATCH_RECONNECT_FAILURE, "serverType", serverType);
-                scheduleWatchReconnect(task, attempt + 1);
-            }
         });
+    }
+
+    /** 推进代际并关闭当前 Watcher。关闭引起的断流回调因代际不符被忽略。 */
+    private void retireWatcher(WatchTask task) {
+        task.generation().replace();
+        Watch.Watcher oldWatcher = watchers.remove(task.watchKey());
+        if (oldWatcher == null) {
+            return;
+        }
+        try {
+            oldWatcher.close();
+        } catch (Exception ignored) {
+        }
     }
 
     // ======================== 注册自愈 ========================

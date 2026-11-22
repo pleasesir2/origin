@@ -53,8 +53,11 @@ public final class WalWriteDomain implements AutoCloseable {
     /** 默认环容量（任务粒度 = 批次，64 个批次 ≈ 6400 条记录的缓冲上限；Disruptor 要求 2 的幂）。 */
     public static final int DEFAULT_CAPACITY = 64;
 
-    /** close 时优雅排空的等待上限；超时视为磁盘灾难（fsync 卡死），强制 halt。 */
-    private static final long SHUTDOWN_TIMEOUT_MS = 5_000L;
+    /**
+     * close 时优雅排空的等待上限。必须大于 {@link WalDurabilityBudget#CHECKPOINT_AWAIT_MS}，
+     * 否则停服末尾提交的 checkpoint 会在写线程 halt 时被掐断。
+     */
+    private static final long SHUTDOWN_TIMEOUT_MS = WalDurabilityBudget.DOMAIN_SHUTDOWN_MS;
 
     /** 指标标签：写入域标识（与 TaskDisruptor 的 disruptor 标签同形）。 */
     private static final String[] METRIC_TAGS = {"disruptor", "wal-write-domain"};

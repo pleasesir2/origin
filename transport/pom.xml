@@ -47,7 +47,7 @@
             <version>0.8.5</version>
             <exclusions>
                 <!-- 排除 jetcd 传递的所有 vertx 模块，统一由下方显式 vertx-grpc 依赖 +
-                     vertx-stack-depchain BOM 管理版本（对齐 4.5.35，VertxVersionArchTest layer1 上锁） -->
+                     vertx-stack-depchain BOM 管理版本（对齐 4.5.36，VertxVersionArchTest layer1 上锁） -->
                 <exclusion>
                     <groupId>io.vertx</groupId>
                     <artifactId>*</artifactId>
@@ -80,7 +80,7 @@
             <artifactId>grpc-stub</artifactId>
             <version>1.70.0</version>
         </dependency>
-        <!-- vertx-grpc 4.5.35 传递的 grpc-netty/grpc-protobuf 为 1.65.0，钉到 1.70.0
+        <!-- vertx-grpc 4.5.36 传递的 grpc-netty/grpc-protobuf 为 1.65.0，钉到 1.70.0
              与 jetcd-grpc 0.8.5 的 grpc-core 对齐，避免 grpc 构件跨版本混排 -->
         <dependency>
             <groupId>io.grpc</groupId>

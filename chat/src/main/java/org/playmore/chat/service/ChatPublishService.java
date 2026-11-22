@@ -9,6 +9,9 @@ import org.playmore.api.exception.GameError;
 import org.playmore.chat.channel.ChannelKey;
 import org.playmore.chat.channel.ChannelKind;
 import org.playmore.chat.fanout.ChatFanout;
+import org.playmore.chat.owner.CellHop;
+import org.playmore.chat.owner.ChatCellDirectory;
+import org.playmore.chat.owner.ChatCellForwarder;
 import org.playmore.chat.pipeline.ChatPipeline;
 import org.playmore.chat.pipeline.PublishGuard;
 import org.playmore.chat.store.ChatChannelStore;
@@ -40,16 +43,21 @@ public class ChatPublishService {
     private final ChatSessionStore sessionStore;
     private final ChatFanout fanout;
     private final ChatMsgIdGenerator idGenerator;
+    private final ChatCellDirectory directory;
+    private final ChatCellForwarder forwarder;
 
     @Inject
     public ChatPublishService(ChatPipeline pipeline, ChatChannelStore channelStore,
                               ChatSessionStore sessionStore, ChatFanout fanout,
-                              ChatMsgIdGenerator idGenerator) {
+                              ChatMsgIdGenerator idGenerator,
+                              ChatCellDirectory directory, ChatCellForwarder forwarder) {
         this.pipeline = pipeline;
         this.channelStore = channelStore;
         this.sessionStore = sessionStore;
         this.fanout = fanout;
         this.idGenerator = idGenerator;
+        this.directory = directory;
+        this.forwarder = forwarder;
     }
 
     /**
@@ -77,6 +85,16 @@ public class ChatPublishService {
         //    allianceId 均取 sender 上下文 —— 权威侧填充，客户端无法伪造）
         ChannelKey ck = resolve(rq);
         String kindTag = ck.kind().name();
+        if (directory.enforce()) {
+            int cell = directory.cellOf(ck);
+            if (!directory.owns(cell)) {
+                int owner = directory.ownerOf(cell);
+                if (CellHop.hopped(rq) || owner <= 0 || owner == directory.self()) {
+                    return finish(reject(GameError.CHAT_CHANNEL_REBUILDING, 0L), start, kindTag);
+                }
+                return forwarder.publish(rq, owner);
+            }
+        }
         try {
             // ② pipeline：禁言 / 敏感词 / 拉黑 / 陌生人（首个拒绝短路）
             PublishGuard.Verdict verdict =

@@ -7,6 +7,7 @@ import lombok.extern.log4j.Log4j2;
 import org.playmore.api.db.MongoManagerComponent;
 import org.playmore.api.db.SegmentIdAllocator;
 import org.playmore.common.config.AppConfig;
+import org.playmore.common.util.PmFuture;
 
 /**
  * 玩家 ID 发号器（playerId 中可见区服 id）。
@@ -50,19 +51,13 @@ public class PlayerIdGenerator {
     }
 
     /**
-     * 生成下一个 playerId（阻塞，需在虚拟线程上下文调用）。
-     * <p>
-     * ⚠️ 内部经 {@link SegmentIdAllocator#next()}（{@code synchronized} + 持锁挂起），
-     * <b>禁止在 Future 回调链 / loader 中调用</b>，异步场景一律改用 {@link #nextPlayerIdAsync(int)}。
+     * 生成下一个 playerId（需在虚拟线程上下文调用，统一委托 {@link #nextPlayerIdAsync(int)} 状态机，无持锁挂起）。
      *
      * @param zoneId 区服 id
      * @return playerId（高位含 zoneId）
      */
     public long nextPlayerId(int zoneId) {
-        long seq = allocator.next();
-        long playerId = zoneId * ZONE_FACTOR + seq;
-        log.info("生成 playerId, zoneId: {}, seq: {}, playerId: {}", zoneId, seq, playerId);
-        return playerId;
+        return PmFuture.await(nextPlayerIdAsync(zoneId));
     }
 
     /**

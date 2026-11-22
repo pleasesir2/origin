@@ -169,6 +169,12 @@ public enum ChatMetric implements Metric {
     /** 黑名单缓存拒绝迟到旧写（tag: op）—— 证明版本裁决在生效（doc/49 D13） */
     BLOCK_CACHE_STALE("chat.block.cache.stale"),
 
+    /** 发言或热历史被转到 cell 主节点（tag: op=publish/history） */
+    CELL_FORWARD("chat.cell.forward"),
+
+    /** 本节点当前持有的 cell 数 */
+    CELL_OWNED("chat.cell.owned"),
+
     ;
 
     private final String metricName;

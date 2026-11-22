@@ -11,7 +11,9 @@ import org.playmore.common.wal.WalWriter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -243,6 +245,39 @@ public class MapDbWalStore implements AutoCloseable {
      */
     public void put(String key, JsonObject value) throws IOException {
         put(key, value.encode());
+    }
+
+    /**
+     * 批量写入。整批 WAL 只 fsync 一次，然后写入 MapDB。
+     * 调用方再对这一批做一次 checkpoint。
+     *
+     * @param entries key → 文档，空表直接返回
+     * @throws IOException 水位超限或 WAL 写入失败。超限时一条都不写
+     */
+    public void putAll(Map<String, JsonObject> entries) throws IOException {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        int size = entries.size();
+        if (maxEntries > 0 && mapDbStore.size(DEFAULT_MAP_NAME) + size > maxEntries) {
+            throw new IOException("备份水位超限, store=" + storeName + ", incoming=" + size
+                    + ", maxEntries=" + maxEntries);
+        }
+        List<String> keys = new ArrayList<>(size);
+        List<String> values = new ArrayList<>(size);
+        WalRecord[] records = new WalRecord[size];
+        int i = 0;
+        for (Map.Entry<String, JsonObject> entry : entries.entrySet()) {
+            String encoded = entry.getValue().encode();
+            keys.add(entry.getKey());
+            values.add(encoded);
+            records[i++] = WalRecord.put(walWriter.nextTxnId(), entry.getKey(), encoded);
+        }
+        walWriter.writeBatch(records);
+        for (int n = 0; n < size; n++) {
+            mapDbStore.put(DEFAULT_MAP_NAME, keys.get(n), values.get(n));
+        }
+        writesSinceCheckpoint += size;
     }
 
     /**

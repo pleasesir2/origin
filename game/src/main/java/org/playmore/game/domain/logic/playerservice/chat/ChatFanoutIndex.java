@@ -104,6 +104,12 @@ public class ChatFanoutIndex {
     /** gatewayServerId → 当前挂在该网关上的连接。离线清理只扫这一份。 */
     private final ConcurrentHashMap<Integer, Set<ChannelId>> byGateway = new ConcurrentHashMap<>();
 
+    /** 频道 → 按网关冻好的收件人。订阅变化时丢掉，下一次下发重建。 */
+    private final ConcurrentHashMap<String, GatewayFanoutPlan> fanoutSnap = new ConcurrentHashMap<>();
+
+    /** 订阅变更序号。快照带上当时的序号，变更插在重建中间时丢掉这份快照。 */
+    private final AtomicInteger membershipEpoch = new AtomicInteger();
+
     // ======================== Lane（D16 生命周期化 + D1 Hint 收件箱 + D2 reorder） ========================
 
     /** 批内分组键：频道 + 目标模式（Hint 合并粒度） */
@@ -138,6 +144,7 @@ public class ChatFanoutIndex {
         long deadlineNanos;                       // 0 = 当前无缺口
         long lastTouchNanos;
         boolean broadcastAll;
+        final WorldPushBudget worldBudget = new WorldPushBudget();
     }
 
     /** Lane 配置（doc/refactor/49 D16：全部来自 chat.fanout.*，启动期快照） */
@@ -447,10 +454,12 @@ public class ChatFanoutIndex {
         }
         bindRoleChannel(roleId, channelId);
         for (String ck : subscribe) {
+            invalidateFanout(ck);
             byRoom.computeIfAbsent(ck, k -> ConcurrentHashMap.newKeySet()).add(channelId);
             byConn.computeIfAbsent(channelId, k -> ConcurrentHashMap.newKeySet()).add(ck);
         }
         for (String ck : unsubscribe) {
+            invalidateFanout(ck);
             Set<ChannelId> conns = byRoom.get(ck);
             if (conns != null) {
                 conns.remove(channelId);
@@ -475,8 +484,16 @@ public class ChatFanoutIndex {
         removeChannel(channelId);
         trackGateway(channelId);
         for (String ck : cks) {
+            invalidateFanout(ck);
             byRoom.computeIfAbsent(ck, _ -> ConcurrentHashMap.newKeySet()).add(channelId);
             byConn.computeIfAbsent(channelId, _ -> ConcurrentHashMap.newKeySet()).add(ck);
+        }
+    }
+
+    private void invalidateFanout(String ck) {
+        membershipEpoch.incrementAndGet();
+        if (ck != null) {
+            fanoutSnap.remove(ck);
         }
     }
 
@@ -491,6 +508,7 @@ public class ChatFanoutIndex {
             return;
         }
         for (String ck : rooms) {
+            invalidateFanout(ck);
             Set<ChannelId> conns = byRoom.get(ck);
             if (conns != null) {
                 conns.remove(channelId);
@@ -758,7 +776,7 @@ public class ChatFanoutIndex {
             cs.pending.clear();
             cs.deadlineNanos = 0;
             cs.expectedMid = maxMid + 1;
-            emit(entry.getKey(), cs, out, now);
+            emit(st, entry.getKey(), cs, out, now);
             st.pendingHints.merge(new HintKey(entry.getKey(), cs.broadcastAll), maxMid, Math::max);
         }
     }
@@ -824,7 +842,7 @@ public class ChatFanoutIndex {
                 reorderBuffered.addAndGet(-cs.pending.size());
                 cs.expectedMid = cs.pending.lastKey() + 1;
                 cs.pending.clear();
-                emit(entry.getKey(), cs, all, now);
+                emit(st, entry.getKey(), cs, all, now);
                 continue;
             }
             List<ChatMsg> out = new ArrayList<>();
@@ -839,7 +857,7 @@ public class ChatFanoutIndex {
                 cs.expectedMid = e.getKey() + 1;
             }
             if (!out.isEmpty()) {
-                emit(entry.getKey(), cs, out, now);
+                emit(st, entry.getKey(), cs, out, now);
             }
             // 仍有 pending ⇒ 有缺口：首次发现时起算 deadline（不因新消息重置，防缺口被无限拖延）
             if (cs.pending.isEmpty()) {
@@ -868,7 +886,7 @@ public class ChatFanoutIndex {
             cs.pending.clear();
             cs.deadlineNanos = 0;
             cs.expectedMid = maxMid + 1;
-            emit(entry.getKey(), cs, out, now);
+            emit(st, entry.getKey(), cs, out, now);
             MetricsManager.increment(ChatMetric.FANOUT_REORDER_TIMEOUT, "cause", expired ? "window" : "overflow");
             st.pendingHints.merge(new HintKey(entry.getKey(), cs.broadcastAll), maxMid, Math::max);
         }
@@ -929,7 +947,7 @@ public class ChatFanoutIndex {
                 List<ChatMsg> out = new ArrayList<>(cs.pending.values());
                 reorderBuffered.addAndGet(-cs.pending.size());
                 cs.pending.clear();
-                emit(oldest.getKey(), cs, out, now);
+                emit(st, oldest.getKey(), cs, out, now);
             }
             st.channels.remove(oldest.getKey());
         }
@@ -947,7 +965,7 @@ public class ChatFanoutIndex {
                 List<ChatMsg> out = new ArrayList<>(cs.pending.values());
                 reorderBuffered.addAndGet(-cs.pending.size());
                 cs.pending.clear();
-                emit(entry.getKey(), cs, out, now);
+                emit(st, entry.getKey(), cs, out, now);
             }
         }
         st.channels.clear();
@@ -955,11 +973,17 @@ public class ChatFanoutIndex {
         emitHints(st);
     }
 
-    /** 成帧下发（BatchChatMsgNtf 单份 body 扇出，doc/46 §4.3/§4.4 路径） */
-    private void emit(String ck, ChannelState cs, List<ChatMsg> msgs, long now) {
+    /** 成帧下发。世界频道超过每秒预算时只记 Hint，正文留给历史热窗。 */
+    private void emit(LaneState st, String ck, ChannelState cs, List<ChatMsg> msgs, long now) {
         MetricsManager.record(ChatMetric.FANOUT_BATCH_SIZE, msgs.size());
         MetricsManager.record(ChatMetric.FANOUT_REORDER_DELAY,
                 Duration.ofNanos(Math.max(0, now - cs.lastTouchNanos)));
+        if (ck.startsWith("wd:") && !cs.worldBudget.admit(msgs.size(), now)) {
+            long mid = msgs.get(msgs.size() - 1).getMid();
+            st.pendingHints.merge(new HintKey(ck, cs.broadcastAll), mid, Math::max);
+            MetricsManager.increment(ChatMetric.FANOUT_HINT_SENT, "reason", "world_budget");
+            return;
+        }
         ByteString body = BatchChatMsgNtf.newBuilder().addAllMsgs(msgs).setDropped(0).build().toByteString();
         fanoutToGateways(ck, cs.broadcastAll, ChatNtfCmd.BATCH_CHAT_MSG_NTF, body, msgs.getFirst().getUid());
     }
@@ -986,14 +1010,21 @@ public class ChatFanoutIndex {
             return;
         }
 
-        // 2. 按 gatewayServerId 分组（batch 通道按实例 DIRECT 路由）
-        Map<Integer, List<PbChannelId>> byGateway = new HashMap<>();
-        for (ChannelId c : targets) {
-            byGateway.computeIfAbsent(c.gatewayServerId(), k -> new ArrayList<>())
-                    .add(PbChannelId.newBuilder()
-                            .setChannelId(c.channelId())
-                            .setGatewayServerId(c.gatewayServerId())
-                            .build());
+        // 2. 按 gatewayServerId 分组。订阅未变时复用已建好的 PbChannelId。
+        Map<Integer, List<PbChannelId>> byGateway;
+        if (broadcastAll) {
+            byGateway = GatewayFanoutPlan.of(channelByRole.values()).byGateway;
+        } else {
+            int epoch = membershipEpoch.get();
+            GatewayFanoutPlan cached = fanoutSnap.get(ck);
+            if (cached == null || cached.epoch != epoch) {
+                cached = GatewayFanoutPlan.of(epoch, targets);
+                fanoutSnap.put(ck, cached);
+                if (membershipEpoch.get() != epoch) {
+                    fanoutSnap.remove(ck, cached);
+                }
+            }
+            byGateway = cached.byGateway;
         }
 
         // 3. 逐 gateway 组发通用 batch（body 直存原始下行字节，

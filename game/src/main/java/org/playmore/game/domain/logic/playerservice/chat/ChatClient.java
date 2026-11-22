@@ -20,9 +20,11 @@ import org.playmore.common.chat.client.proto.ChatSessionListRs;
 import org.playmore.common.config.AppConfig;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.ChatMetric;
+import org.playmore.common.transport.grpc.router.RpcRoutes;
 import org.playmore.common.transport.proto.ChatPublishRq;
 import org.playmore.common.transport.proto.ChatPublishRs;
 import org.playmore.common.transport.proto.ChatSenderContext;
+import org.playmore.common.transport.proto.ServerType;
 import org.playmore.game.rpc.chat.ChatRpcClient;
 
 /**
@@ -54,7 +56,7 @@ public class ChatClient {
                            boolean preValidated) {
         long start = System.currentTimeMillis();
         ChatChannelRef channel = rq.getChannel();
-        ChatPublishRq pub = ChatPublishRq.newBuilder()
+        ChatPublishRq.Builder pub = ChatPublishRq.newBuilder()
                 .setSender(sender)
                 .setKind(channel.getKind().getNumber())
                 .setTargetId(resolveTarget(channel, zoneId))
@@ -63,9 +65,9 @@ public class ChatClient {
                 .setExtra(rq.getExtra())
                 .setClientMsgId(rq.getClientMsgId())
                 .setPreValidated(preValidated)
-                .setFromServerId(AppConfig.getInt("treasure.game.server.id", 1))
-                .build();
-        ChatPublishRs rs = RPC.chatPublish(sender.getRoleId(), pub);
+                .setFromServerId(AppConfig.getInt("treasure.game.server.id", 1));
+        stampOwner(pub, publishCk(sender, channel, zoneId, allianceId));
+        ChatPublishRs rs = RPC.chatPublish(sender.getRoleId(), pub.build());
         recordForwardTimeout(channel.getKind().name(), rs.getCode());
         MetricsManager.record(ChatMetric.FORWARD_DURATION,
                 java.time.Duration.ofMillis(System.currentTimeMillis() - start),
@@ -93,16 +95,18 @@ public class ChatClient {
     public ChatHistoryRs history(long roleId, int zoneId, ChatHistoryRq rq) {
         long start = System.currentTimeMillis();
         ChatChannelRef channel = rq.getChannel();
-        org.playmore.common.transport.proto.ChatHistoryRq req =
+        org.playmore.common.transport.proto.ChatHistoryRq.Builder req =
                 org.playmore.common.transport.proto.ChatHistoryRq.newBuilder()
                         .setRoleId(roleId)
                         .setKind(channel.getKind().getNumber())
                         .setTargetId(resolveHistoryTarget(channel, zoneId))
                         .setSinceMid(rq.getSinceMid())
                         .setLimit(rq.getLimit())
-                        .setBeforeMid(rq.getBeforeMid())
-                        .build();
-        org.playmore.common.transport.proto.ChatHistoryRs rs = RPC.chatHistory(roleId, req);
+                        .setBeforeMid(rq.getBeforeMid());
+        if (rq.getBeforeMid() <= 0) {
+            stampOwner(req, historyCk(roleId, zoneId, channel));
+        }
+        org.playmore.common.transport.proto.ChatHistoryRs rs = RPC.chatHistory(roleId, req.build());
         recordForwardTimeout("history", rs.getCode());
         MetricsManager.record(ChatMetric.FORWARD_DURATION,
                 java.time.Duration.ofMillis(System.currentTimeMillis() - start),
@@ -139,6 +143,43 @@ public class ChatClient {
             case CHANNEL_PRIVATE, CHANNEL_REGION -> channel.getTargetId();
             case CHANNEL_WORLD, CHANNEL_SYSTEM -> zoneId;
             default -> 0;
+        };
+    }
+
+    private static void stampOwner(com.google.protobuf.GeneratedMessageV3.Builder<?> builder, String ck) {
+        if (ck == null) {
+            return;
+        }
+        int owner = ChatCellRouteCache.ownerOf(ck);
+        if (owner > 0) {
+            if (builder instanceof ChatPublishRq.Builder pub) {
+                pub.setRouteMeta(RpcRoutes.direct(ServerType.CHAT, owner).toProto());
+            } else if (builder instanceof org.playmore.common.transport.proto.ChatHistoryRq.Builder hist) {
+                hist.setRouteMeta(RpcRoutes.direct(ServerType.CHAT, owner).toProto());
+            }
+        }
+    }
+
+    private static String publishCk(ChatSenderContext sender, ChatChannelRef channel, int zoneId, long allianceId) {
+        int zone = sender.getZoneId() > 0 ? (int) sender.getZoneId() : zoneId;
+        return switch (channel.getKind()) {
+            case CHANNEL_WORLD -> ChatChannelKeys.world(zone);
+            case CHANNEL_SYSTEM -> ChatChannelKeys.system(zone);
+            case CHANNEL_ALLIANCE -> allianceId > 0 ? ChatChannelKeys.alliance(allianceId) : null;
+            case CHANNEL_PRIVATE -> ChatChannelKeys.privateChat(sender.getRoleId(), channel.getTargetId());
+            case CHANNEL_REGION -> "rg:" + zone + "-" + channel.getTargetId();
+            case CHANNEL_CROSS -> "cs:default";
+            default -> null;
+        };
+    }
+
+    private static String historyCk(long roleId, int zoneId, ChatChannelRef channel) {
+        return switch (channel.getKind()) {
+            case CHANNEL_WORLD -> ChatChannelKeys.world(zoneId);
+            case CHANNEL_SYSTEM -> ChatChannelKeys.system(zoneId);
+            case CHANNEL_PRIVATE -> ChatChannelKeys.privateChat(roleId, channel.getTargetId());
+            case CHANNEL_REGION -> "rg:" + zoneId + "-" + channel.getTargetId();
+            default -> null;
         };
     }
 

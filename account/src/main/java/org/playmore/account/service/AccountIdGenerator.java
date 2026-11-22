@@ -2,11 +2,13 @@ package org.playmore.account.service;
 
 import com.google.inject.Inject;
 import com.google.inject.Singleton;
+import io.vertx.core.Future;
 import lombok.extern.log4j.Log4j2;
 import org.playmore.account.constant.AccountConst;
 import org.playmore.api.db.MongoManagerComponent;
 import org.playmore.api.db.SegmentIdAllocator;
 import org.playmore.common.config.AppConfig;
+import org.playmore.common.util.PmFuture;
 
 /**
  * 全局账号 ID 发号器。
@@ -46,11 +48,20 @@ public class AccountIdGenerator {
     }
 
     /**
-     * 生成下一个全局唯一账号 id（阻塞，需在虚拟线程上下文调用）。
+     * 生成下一个全局唯一账号 id（需在虚拟线程上下文调用，底层走 {@link #nextAccountIdAsync()} 无持锁挂起）。
      *
      * @return 账号 id
      */
     public long nextAccountId() {
-        return ACCOUNT_ID_BASE + allocator.next();
+        return PmFuture.await(nextAccountIdAsync());
+    }
+
+    /**
+     * 异步生成下一个全局唯一账号 id（零阻塞，可在任意线程 / Future 回调链中调用）。
+     *
+     * @return 账号 id Future
+     */
+    public Future<Long> nextAccountIdAsync() {
+        return allocator.nextAsync().map(seq -> ACCOUNT_ID_BASE + seq);
     }
 }

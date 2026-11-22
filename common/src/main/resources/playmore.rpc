@@ -700,6 +700,17 @@ consumer ChatToGame : RpcGameService {
     retries      = 0;
 }
 
+// Chat → Chat：cell 主节点转发（发言 / 热历史）。retries=0，幂等由客户端 clientMsgId 承担。
+consumer ChatToChat : RpcChatService {
+    module       = "chat";
+    providers    = "chat";
+    group        = "default";
+    load-balance = "round_robin";
+    cluster      = "failfast";
+    timeout      = 1000;
+    retries      = 0;
+}
+
 // Account → Chat：GM 黑名单管理（docs/refactor/45 §9.1，ChatBlockAdminService 直调）
 consumer AccountToChat : RpcChatService {
     module       = "account";

@@ -291,7 +291,7 @@ public class ChatFanoutLifecycleTest {
                     }
                     for (int i = 0; i < total / 4; i++) {
                         // 每线程不重叠 mid 区间：同 lane 同频道下 mid 重复会被 reorder TreeMap 覆盖
-                        sink.fanout(rq("wd:11", tid * (total / 4) + i + 1L));
+                        sink.fanout(rq("al:11", tid * (total / 4) + i + 1L));
                         submitted.incrementAndGet();
                     }
                     return null;
