@@ -228,10 +228,10 @@ vertx-grpc protoc 插件已退役；其中 `*GrpcClient` 是 `ServiceMethod` 常
 ### 7.2 持锁句柄生命周期：try-with-resources 强制
 
 - `CoroutineLockHold` 必须 try-with-resources（或 Future 链终态 close），**严禁**裸持有不释放。
-  泄漏有三道防线兜底（hold 栈扫描 / `CoroutineLockTaskBoundary` 任务边界清扫 / 空闲回收器），
-  但兜底是保险不是许可。
-- `@Subscribe` dispatcher 已由生成代码统一包 `CoroutineLockTaskBoundary`（A7），
-  手写消费路径若绕过 dispatcher 需自行包边界。
+  编译期 R4 要求句柄进入 `try-with-resources` 或在同方法 `close()`。生成的
+  `@Subscribe` dispatcher 不再包 `CoroutineLockTaskBoundary`，漏 `close()` 不会在消息结束时被强制释放。
+- 消息出口由 `BaseVerticle` 调用 `CoroutineLineages.clearTaskLocal()`，避免下一条消息继承
+  挂在 Vert.x Context 上的 lineage。这只清任务身份，不关锁。
 
 ### 7.3 阻塞规则：EVENT_LOOP Actor 禁阻塞取锁
 

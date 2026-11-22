@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -330,15 +331,6 @@ public class SubscribeCodegenProcessorTest {
             }
             """;
 
-    private static final String STUB_LOCK_TASK_BOUNDARY = """
-            package org.playmore.api.lock;
-            import java.util.function.Supplier;
-            public final class CoroutineLockTaskBoundary {
-                public static void run(Runnable task) { task.run(); }
-                public static <T> T call(Supplier<T> task) { return task.get(); }
-            }
-            """;
-
     /** 唯一 record 豁免：内存源码声明同 FQCN，processor 模块不物理依赖 playmore_api（doc/50 §4.4）。 */
     private static final String STUB_RPC_CMD_ENVELOPE = """
             package org.playmore.api.rpc;
@@ -383,7 +375,6 @@ public class SubscribeCodegenProcessorTest {
         stubs.put("org.playmore.api.verticle.BaseVerticle", STUB_BASE_VERTICLE);
         stubs.put("org.playmore.api.verticle.eventbus.SubscribeDispatcher", STUB_SUBSCRIBE_DISPATCHER);
         stubs.put("org.playmore.api.config.AppContext", STUB_APP_CONTEXT);
-        stubs.put("org.playmore.api.lock.CoroutineLockTaskBoundary", STUB_LOCK_TASK_BOUNDARY);
         stubs.put("org.playmore.api.verticle.manager.ExternalEventManager", STUB_EXTERNAL_EVENT_MANAGER);
         stubs.put("org.playmore.api.rpc.RpcCmdEnvelope", STUB_RPC_CMD_ENVELOPE);
         stubs.put("io.vertx.core.json.JsonObject", STUB_JSON_OBJECT);
@@ -498,10 +489,10 @@ public class SubscribeCodegenProcessorTest {
                 + " FixtureEvent.JSON_ARRAY, FixtureEvent.PROTO, FixtureEvent.PRIMITIVE, FixtureEvent.WRAPPER,"
                 + " FixtureEvent.STRING, FixtureEvent.ZERO_PARAM, BroadcastFixtureEvent.TEST);"));
 
-        // 广播注册：Consumer 形态 + 类型固化实参；任务边界包住持锁泄漏（docs/53 A7）
-        assertTrue(src.contains("CoroutineLockTaskBoundary.call"));
+        // 广播注册：直接调用，不再包 CoroutineLockTaskBoundary
+        assertFalse(src.contains("CoroutineLockTaskBoundary"));
         assertTrue(src.contains("\"broadcast_onBroadcast\""));
-        assertTrue(src.contains("CoroutineLockTaskBoundary.run(() -> verticle.onBroadcast((java.lang.String) __p))"));
+        assertTrue(src.contains("(__p) -> verticle.onBroadcast((java.lang.String) __p)"));
     }
 
     @Test

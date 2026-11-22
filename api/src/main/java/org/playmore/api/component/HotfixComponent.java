@@ -21,7 +21,7 @@ import java.util.concurrent.TimeoutException;
  * <b>部署模型</b>：热更编译和应用需要跨 Actor 等待应答，
  * WORKER 执行域禁止等待（阻塞等应答会自死锁，Future.await 被 Vert.x 禁止），
  * 因此迁移到虚拟线程执行域：handler 内 {@code PmFuture.await(...)} 后同步返回
- * （保留 EventBus 逐条串行与 {@code CoroutineLockTaskBoundary} 任务边界）。
+ * （保留 EventBus 逐条串行；消息返回时由 {@code BaseVerticle} 清掉任务 lineage）。
  * <p>
  * <b>存在性探测</b>：hotswap 是 api 的 optional 依赖，由各服务打包时自行引入；
  * 未引入热更模块的进程（或 hotfix.enabled=false 导致 Agent 未加载）跳过部署，

@@ -62,9 +62,10 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
      * Vert.x Future：一律<b>禁止</b>作为方法返回值（doc/54 §5.6 同步订阅契约）。
      * <p>
      * 返回未完成 Future 的异步回包会破坏 EventBus consumer 逐条串行（drain 循环
-     * 在 handler 返回后立即投递下一条），且绕过 {@code CoroutineLockTaskBoundary}
-     * 任务边界（泄漏 Hold 无法兜底）。需要异步逻辑时：虚拟线程模型用
-     * {@code PmFuture.await()}，EVENT_LOOP 模型用 {@code lockWriteAsync + compose}。
+     * 在 handler 返回后立即投递下一条），并且 {@code BaseVerticle} 在方法返回时
+     * 就会 {@code clearTaskLocal()}，continuation 里看到的 lineage 已经没了。
+     * 需要异步逻辑时：虚拟线程模型用 {@code PmFuture.await()}，EVENT_LOOP 模型用
+     * {@code lockWriteAsync + compose}。
      * 用 {@code Types#erasure + Types#isAssignable} 判定，覆盖裸 Future、
      * {@code Future<T>} 与 Future 实现类。
      */
@@ -343,7 +344,6 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
             // imports
             Set<String> imports = new TreeSet<>();
             imports.add("org.playmore.api.config.AppContext");
-            imports.add("org.playmore.api.lock.CoroutineLockTaskBoundary");
             imports.add("org.playmore.api.verticle.BaseVerticle");
             imports.add("org.playmore.api.verticle.eventbus.SubscribeDispatcher");
             imports.add("org.playmore.api.verticle.eventbus.event.Address");
@@ -551,10 +551,9 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
                                          List<ExternalMethodInfo> extDispatchMethods) {
         w.println("    @Override");
         w.println("    public Object dispatch(Object self, Address address, Object payload) {");
-        w.println("        return CoroutineLockTaskBoundary.call(() -> {");
 
         if (dispatchMethods.isEmpty() && extDispatchMethods.isEmpty()) {
-            w.println("            return BaseVerticle.RouteMiss.MISSING;");
+            w.println("        return BaseVerticle.RouteMiss.MISSING;");
         } else {
             // 按枚举类型分组：@Subscribe 方法
             Map<String, List<SubscribeMethodInfo>> subByType = new LinkedHashMap<>();
@@ -635,10 +634,9 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
                 w.println("            };");
                 w.println("        }");
             }
-            w.println("            return BaseVerticle.RouteMiss.MISSING;");
+            w.println("        return BaseVerticle.RouteMiss.MISSING;");
         }
 
-        w.println("        });");
         w.println("    }");
         w.println();
     }
@@ -663,9 +661,9 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
                     w.println("            " + addr.enumSimpleName + "." + addr.constantName + ",");
                     w.println("            \"" + consumerName + "\",");
                     if (m.isVoid) {
-                        w.println("            (java.util.function.Consumer<Object>) (__p) -> CoroutineLockTaskBoundary.run(() -> verticle." + m.methodName + "(" + arg + "))");
+                        w.println("            (java.util.function.Consumer<Object>) (__p) -> verticle." + m.methodName + "(" + arg + ")");
                     } else {
-                        w.println("            (java.util.function.Function<Object, Object>) (__p) -> CoroutineLockTaskBoundary.call(() -> verticle." + m.methodName + "(" + arg + "))");
+                        w.println("            (java.util.function.Function<Object, Object>) (__p) -> verticle." + m.methodName + "(" + arg + ")");
                     }
                     w.println("        );");
                 }
@@ -681,9 +679,9 @@ public class SubscribeCodegenProcessor extends AbstractProcessor {
                     w.println("            " + addr.enumSimpleName + "." + addr.constantName + ",");
                     w.println("            \"" + consumerName + "\",");
                     if (m.isVoid) {
-                        w.println("            (java.util.function.Consumer<Object>) (__p) -> CoroutineLockTaskBoundary.run(() -> " + accessor + "." + m.methodName + "(" + arg + "))");
+                        w.println("            (java.util.function.Consumer<Object>) (__p) -> " + accessor + "." + m.methodName + "(" + arg + ")");
                     } else {
-                        w.println("            (java.util.function.Function<Object, Object>) (__p) -> CoroutineLockTaskBoundary.call(() -> " + accessor + "." + m.methodName + "(" + arg + "))");
+                        w.println("            (java.util.function.Function<Object, Object>) (__p) -> " + accessor + "." + m.methodName + "(" + arg + ")");
                     }
                     w.println("        );");
                 }

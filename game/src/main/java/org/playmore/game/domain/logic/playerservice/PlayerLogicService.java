@@ -18,8 +18,8 @@ import org.playmore.common.transport.proto.RpcResponse;
  * 与玩家实例弱耦合的 {@code @Subscribe} 订阅方法集中于此，经
  * {@code @ExternalSubscribe(verticle = PlayerActor.class)} 绑定：编译期由
  * SubscribeCodegenProcessor 合并进 {@code PlayerActor$$SubscribeDispatcher}，
- * 与 Actor 自身的 {@code @Subscribe} 路由统一分发（同样包裹 CoroutineLockTaskBoundary，
- * 在 PlayerActor 的消息上下文中串行执行，线程语义不变）。需要玩家实例时经
+ * 与 Actor 自身的 {@code @Subscribe} 路由统一分发（在 PlayerActor 的消息上下文中
+ * 串行执行，线程语义不变；消息返回时由 BaseVerticle 清掉任务 lineage）。需要玩家实例时经
  * {@link VertxUtil#actor()} 获取当前消息上下文中的 PlayerActor。
  * <p>
  * 仍保留在 {@link PlayerSessionService}。

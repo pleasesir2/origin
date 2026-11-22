@@ -25,6 +25,7 @@ import org.playmore.api.verticle.eventbus.event.InternalAddress;
 import org.playmore.api.verticle.manager.ExternalEventManager;
 import org.playmore.api.verticle.manager.HotfixServiceReplacer;
 import org.playmore.common.config.AppConfig;
+import org.playmore.common.lock.CoroutineLineages;
 import org.playmore.common.lock.LockPropagation;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.ActorMetric;
@@ -491,8 +492,9 @@ public class BaseVerticle extends AbstractVerticle {
      * 返回值直接回包，不再支持 {@link Future} 异步回包。
      * <p>
      * 异步回包曾允许 handler 返回未完成 Future 后立即让出，导致 EventBus consumer
-     * 「一次只处理一条消息」的串行保证失效（同一 Actor 的两条消息交叠执行），
-     * 且绕过 {@code CoroutineLockTaskBoundary} 的任务边界（泄漏 Hold 无法兜底）。
+     * 「一次只处理一条消息」的串行保证失效（同一 Actor 的两条消息交叠执行）。
+     * 方法返回时本类会 {@link CoroutineLineages#clearTaskLocal()}，未完成的 continuation
+     * 会看到已经被清掉的 lineage。锁的释放靠 {@code try-with-resources}，不再由分发器兜底。
      * 需要异步逻辑时：虚拟线程模型用 {@code PmFuture.await()}（挂起整条调用栈，串行不破）；
      * EVENT_LOOP 模型用 {@code lockWriteAsync + compose}。
      * 生成代码与热更注册均已做编译期 / 注册期拦截，此处为运行期兜底防线。
@@ -588,6 +590,9 @@ public class BaseVerticle extends AbstractVerticle {
                 if (span != null) {
                     span.end();
                 }
+                // 在链路 scope 恢复之前清掉本条消息写进 Context 的 lineage。
+                // 锁句柄由 try-with-resources 释放，这里不再强制关锁。
+                CoroutineLineages.clearTaskLocal();
             }
         }
     }
@@ -882,6 +887,8 @@ public class BaseVerticle extends AbstractVerticle {
                     log.error("vertx eventbus, ads: {}, msg: {}, consumer: {}, error: {}", realAddress, msg,
                             consumerName, tx);
                     event.reply(tx);
+                } finally {
+                    CoroutineLineages.clearTaskLocal();
                 }
             }
 
@@ -920,6 +927,8 @@ public class BaseVerticle extends AbstractVerticle {
                     event.reply(null);
                 } catch (Throwable tx) {
                     log.error("vertx eventbus, ads: {}, msg: {}, consumer: {}, error: {}", realAddress, msg, consumerName, tx);
+                } finally {
+                    CoroutineLineages.clearTaskLocal();
                 }
             }
 

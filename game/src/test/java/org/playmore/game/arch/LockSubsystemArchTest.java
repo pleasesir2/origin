@@ -277,7 +277,7 @@ public class LockSubsystemArchTest {
     }
 
     @Test
-    public void a7_subscribe_dispatchers_wrap_task_boundary() throws Exception {
+    public void a7_subscribe_dispatchers_do_not_wrap_task_boundary() throws Exception {
         Path annotations = Path.of("target/generated-sources/annotations");
         assertTrue("未找到 generated-sources/annotations", Files.isDirectory(annotations));
         List<Path> files;
@@ -287,8 +287,8 @@ public class LockSubsystemArchTest {
         assertFalse("未生成 $$SubscribeDispatcher，A7 会空跑", files.isEmpty());
         for (Path file : files) {
             String src = Files.readString(file);
-            assertTrue(file + " 必须经 CoroutineLockTaskBoundary 包装（docs/53 A7）",
-                    src.contains("CoroutineLockTaskBoundary.call"));
+            assertFalse(file + " 不得再包 CoroutineLockTaskBoundary（锁释放靠 try-with-resources）",
+                    src.contains("CoroutineLockTaskBoundary"));
         }
     }
 
