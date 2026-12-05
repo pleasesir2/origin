@@ -69,6 +69,7 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
     private final Set<Long> onlineKeys = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean stopping = new AtomicBoolean(false);
     private final LoginAdmission loginAdmission;
+    private final long activateTimeoutNanos;
 
     public PlayerManagerComponent() {
         this.loginAdmission = new LoginAdmission(
@@ -96,11 +97,17 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
         if (retireBackgroundMs < 1L) {
             retireBackgroundMs = 30_000L;
         }
+        long activateTimeoutMs = AppConfig.getLong("player.login.activate-timeout-ms", 8_000L);
+        if (activateTimeoutMs < 1L) {
+            activateTimeoutMs = 8_000L;
+        }
+        this.activateTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(activateTimeoutMs);
         this.cache = MultiLevelCache.<Long, String>builder()
                 .name("player")
                 .addTier(TierSpec.pinned("retain"))
                 .addTier(rank)
                 .addTier(lru)
+                .loadTimeout(Duration.ofMillis(activateTimeoutMs))
                 .loader(this::deployPlayer)
                 .unloader(PlayerManagerComponent::undeployActor)
                 .retireTimeout(Duration.ofMillis(retireMs))
@@ -251,14 +258,36 @@ public class PlayerManagerComponent implements ComponentLifecycle, ActorActivato
     }
 
     private Future<String> deployPlayer(Long roleId) {
-        return replayThenLoad(roleId).compose(snapshot -> deployActor(roleId, snapshot, null, false));
+        long deadlineNanos = resolveLoadDeadlineNanos(roleId);
+        return replayThenLoad(roleId).compose(snapshot ->
+                deployIfInTime(roleId, snapshot, null, false, deadlineNanos));
     }
 
     private Future<String> deployPlayer(Long roleId, PbChannelId channelId, boolean newRole, JsonObject seedDoc) {
+        long deadlineNanos = resolveLoadDeadlineNanos(roleId);
         if (seedDoc != null) {
-            return deployActor(roleId, seedDoc, channelId, newRole);
+            return deployIfInTime(roleId, seedDoc, channelId, newRole, deadlineNanos);
         }
-        return replayThenLoad(roleId).compose(snapshot -> deployActor(roleId, snapshot, channelId, newRole));
+        return replayThenLoad(roleId).compose(snapshot ->
+                deployIfInTime(roleId, snapshot, channelId, newRole, deadlineNanos));
+    }
+
+    private long resolveLoadDeadlineNanos(Long roleId) {
+        long remaining = cache.remainingLoadNanos(roleId);
+        if (remaining == Long.MAX_VALUE) {
+            return System.nanoTime() + activateTimeoutNanos;
+        }
+        return System.nanoTime() + remaining;
+    }
+
+    /** 快照已经晚于统一激活截止时不再部署。部署发出之后若超时，由缓存丢弃回调卸载。 */
+    private Future<String> deployIfInTime(Long roleId, JsonObject snapshot, PbChannelId channelId,
+                                          boolean newRole, long deadlineNanos) {
+        if (System.nanoTime() - deadlineNanos >= 0L || cache.remainingLoadNanos(roleId) <= 0L) {
+            log.warn("激活截止已过，跳过部署, roleId: {}", roleId);
+            return Future.failedFuture(new TimeoutException("player activate deadline exceeded, roleId=" + roleId));
+        }
+        return deployActor(roleId, snapshot, channelId, newRole);
     }
 
     /**

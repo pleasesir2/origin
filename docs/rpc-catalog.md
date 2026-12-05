@@ -5,7 +5,7 @@
 > 本文件由 `generate.bat` 从 `playmore.rpc` 生成，是**跨进程 gRPC** 的唯一索引。
 > 客户端协议（cmdId）见 `docs/protocol-catalog.json`；进程内 Actor 消息见 `AGENTS.md §1`。
 
-统计：**5 个 service / 14 个方法 / 8 个 Provider / 9 个 Consumer**
+统计：**5 个 service / 14 个方法 / 8 个 Provider / 10 个 Consumer**
 
 ## 方法一览
 
@@ -40,6 +40,7 @@
 | account | `RpcHotfixService` | game, gateway, chat | default | round_robin | failfast | 65000 | 0 |
 | game | `RpcChatService` | chat | default | round_robin | failfast | 1000 | 0 |
 | chat | `RpcGameService` | game | default | round_robin | failfast | 2000 | 0 |
+| chat | `RpcChatService` | chat | default | round_robin | failfast | 1000 | 0 |
 | account | `RpcChatService` | chat | default | round_robin | failfast | 3000 | 0 |
 
 ## 每个 Service 的三个名字

@@ -6,8 +6,6 @@ import lombok.Setter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.playmore.api.config.AppContext;
-import org.playmore.api.exception.GameError;
-import org.playmore.api.exception.GameException;
 import org.playmore.api.verticle.BaseVerticle;
 import org.playmore.api.verticle.db.MongoShardRouter;
 import org.playmore.api.verticle.eventbus.ActorMapKey;
@@ -20,9 +18,7 @@ import org.playmore.common.internal.proto.PbMongoOperateMsg;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.msg.ChannelId;
 import org.playmore.common.player.PlayerEntity;
-import org.playmore.common.transport.TransportBody;
 import org.playmore.common.transport.proto.DisconnectReason;
-import org.playmore.common.transport.proto.GatewayMessage;
 import org.playmore.common.transport.proto.PbChannelId;
 import org.playmore.common.transport.util.TimerDefine;
 import org.playmore.common.transport.util.TracedTimer;
@@ -382,7 +378,7 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
 
     private boolean saveNowUnlocked() {
         // 优先重发上次失败缓存的增量（ACK 确认）；发不出去则本次失败，留给调用方重试
-        if (!flushPendingRetryUpdate()) {
+        if (flushPendingRetryUpdateFail()) {
             return false;
         }
 
@@ -432,10 +428,10 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
      *
      * @return true=无待重发缓存或重发成功；false=重发失败（缓存保留，下次再试）
      */
-    private boolean flushPendingRetryUpdate() {
+    private boolean flushPendingRetryUpdateFail() {
         JsonObject retry = pendingRetryUpdate;
         if (retry == null) {
-            return true;
+            return false;
         }
         try {
             JsonObject query = new JsonObject().put("_id", roleId);
@@ -446,10 +442,10 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
             MongoShardRouter.requestOperate(msg);
             pendingRetryUpdate = null;
             log.info("存档失败重试成功, roleId: {}", roleId);
-            return true;
+            return false;
         } catch (Exception e) {
             log.error("存档失败重试仍失败, roleId: {}, error: {}", roleId, e.getMessage());
-            return false;
+            return true;
         }
     }
 
@@ -508,7 +504,7 @@ public class PlayerActor extends BaseVerticle implements PlayerEntity {
         if (!dbDirty) {
             return;
         }
-        if (!flushPendingRetryUpdate()) {
+        if (flushPendingRetryUpdateFail()) {
             return;
         }
         JsonObject update = saveDataIncremental();

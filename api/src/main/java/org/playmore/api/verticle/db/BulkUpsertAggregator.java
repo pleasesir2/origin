@@ -1,76 +1,58 @@
 package org.playmore.api.verticle.db;
 
 import io.vertx.core.Future;
-import org.playmore.common.util.PmFuture;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.mongo.BulkOperation;
 import io.vertx.ext.mongo.MongoClient;
+import io.vertx.ext.mongo.BulkWriteOptions;
 import io.vertx.ext.mongo.MongoClientBulkWriteResult;
+import io.vertx.ext.mongo.MongoClientUpdateResult;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.playmore.api.db.fence.FenceRejectionListener;
 import org.playmore.api.db.fence.FencedWriteRejectedException;
 import org.playmore.api.db.fence.MongoFenceFilter;
+import org.playmore.api.util.VertxUtil;
+import org.playmore.api.verticle.db.BulkUpsertFailureStore.AckStatus;
+import org.playmore.api.verticle.db.BulkUpsertFailureStore.AppendReceipt;
+import org.playmore.api.verticle.db.BulkUpsertFailureStore.FailureEntry;
+import org.playmore.api.verticle.db.BulkUpsertFailureStore.PersistedEntry;
+import org.playmore.api.verticle.db.BulkUpsertFailureStore.WriteReceipt;
+import org.playmore.api.verticle.msg.MongoOperateMsgBuilder;
+import org.playmore.common.attr.AttrUpdateGuard;
+import org.playmore.common.internal.proto.PbMongoOperateMsg;
 import org.playmore.common.lock.FencingToken;
 import org.playmore.common.lock.LockScopeId;
 import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.LockMetric;
 import org.playmore.common.metrics.impl.MongoDbMetric;
-import org.playmore.api.util.VertxUtil;
-import org.playmore.api.verticle.msg.MongoOperateMsgBuilder;
-import org.playmore.common.internal.proto.PbMongoOperateMsg;
+import org.playmore.common.util.PmFuture;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * MongoDB 高频写入微批合并聚合器（bulkWrite）。
+ * MongoDB 高频写入微批合并聚合器（同 key 有序合并 + seq/receipt + 持久化 ACK + Group Force WAL 兜底）。
  * <p>
- * <b>解决的问题</b>：玩家高频存档（{@code PlayerActor} 200ms 节流 tick）会产生大量离散
- * {@code updateOne}，每条都是一次独立网络往返 + 一次 WiredTiger 写 + 一次 oplog 写，
- * 且受 MongoDB 连接池大小限制。3000 在线时这是明确的 DB 写入瓶颈。
- * <p>
- * <b>方案</b>：把同一时间窗口内的 {@code update} 操作按 collection 分组，合并成一次
- * {@link MongoClient#bulkWrite(String, List)}，将 N 次往返压缩为 1 次，显著降低 MongoDB
- * 服务端写压力与连接池占用。
- * <p>
- * <b>触发 flush 的条件</b>（任一满足即 flush）：
+ * <b>核心语义</b>：
  * <ul>
- *   <li>定时 flush：由 {@code MongoDbActor} 的 {@code setPeriodic} 周期驱动（默认 100ms）</li>
- *   <li>单 collection 攒够 {@code maxBatchSize} 条</li>
- *   <li>全局缓冲达到 {@code maxBufferSize}（背压保护，强制 flush）</li>
+ *   <li><b>同 key 有序合并</b>：同一 flush 窗口内针对同一 {@code (collection, _id)} 的多次增量更新
+ *       按 {@code seq/attrVersion} 顺序原地合并（旧增量字段自动并入新批，保留最新版本号），
+ *       从根源杜绝「新版本越过旧增量导致旧字段被版本守卫拒绝丢失」；</li>
+ *   <li><b>单条写无竞争吸收</b>：同分片单条写（如 {@code saveNow}）进入 {@link ShardWriteGate} 前，
+ *       原子吸收本聚合器中同 key 尚未 flush 的缓冲项并合并字段与回执；已进入 flush 的批次则由
+ *       {@link ShardWriteGate} FIFO 链严格保序在单条写之前完成；</li>
+ *   <li><b>明确 DURABLE 与 APPLIED 回执</b>：每个提交返回 {@link Future}{@code <WriteReceipt>}，
+ *       区分 MongoDB 已提交（{@link AckStatus#APPLIED}）、仅落盘失败 WAL（{@link AckStatus#DURABLE}）、
+ *       代际冲突（{@link AckStatus#CONFLICT}）与拒绝/失败（{@link AckStatus#REJECTED}/{@link AckStatus#FAILED}）；</li>
+ *   <li><b>WAL 交接不失持久保护</b>：{@link #replayFailureWal()} 直接经 {@link ShardWriteGate} 向 MongoDB
+ *       执行回放并校验结果，仅对已证明提交的前缀调用 {@code checkpointUpTo}，绝不在入内存缓冲时提前清空 WAL。</li>
  * </ul>
- * <p>
- * <b>线程模型与并发正确性</b>：
- * <ul>
- *   <li>本类实例归属单个 {@code MongoDbActor}（默认单实例）的 Verticle Context 线程，
- *       {@link #offer} 与 {@link #flush} 均在该线程串行执行，普通 {@code HashMap} 即线程安全。</li>
- *   <li>{@link #flush} 内 {@code Future.await} 会让出虚拟线程（释放载体平台线程），让出期间
- *       新的 {@link #offer} 会写入「新缓冲」——因此 flush 第一步即 <b>swap</b> 出当前缓冲，
- *       对快照批次做写入，杜绝「写入途中缓冲被并发修改」。</li>
- *   <li>{@code flushing} 标志位防止 await 让出期间的重入 flush。</li>
- * </ul>
- * <p>
- * <b>顺序性约束（重要）</b>：同一文档的连续存档必须按提交顺序落库，否则旧快照会覆盖新快照。
- * 这靠三层配合，缺一层就不成立：
- * <ol>
- *   <li>发送侧 {@link MongoShardRouter} 按文档主键哈希，把同一文档恒定路由到同一分片；</li>
- *   <li>每分片一个独立聚合器实例（地址 {@code database.mongo.bulk_upsert.{shard}}），
- *       同窗口内同一文档的多次更新按入队顺序进同一个 {@code bulkWrite}
- *       （MongoDB 默认 {@code ordered=true}，顺序执行）；</li>
- *   <li>跨窗口与「单条写」之间由 {@link ShardWriteGate} 串行化 ——
- *       本聚合器与 {@code MONGO_OPERATE} 单条路径<b>共用同一个门闸</b>，
- *       所以「微批 flush」与「saveNow 单条写」不会并发写同一文档。</li>
- * </ol>
- * <p>
- * <b>可靠性定位</b>：本路径为 <b>fire-and-forget</b>（高频、低价值的常规脏数据），
- * 但 bulkWrite 最终失败时<b>不再静默丢弃</b>：操作持久化到 {@link BulkUpsertFailureStore}
- * （JSONL WAL，按追加顺序回放、$set 幂等），WAL 超临界水位触发只读保护 + CRITICAL 熔断。
- * 真正的数据可靠性仍由「即时存盘 {@code saveNow}（request+ACK+WAL）」+「停服 ACK 全量存档」
- * 优先保证，这两条强一致路径不经过本聚合器。
  *
  * @author playmore
  */
@@ -79,50 +61,35 @@ public class BulkUpsertAggregator {
     private static final Logger log = LogManager.getLogger(BulkUpsertAggregator.class);
 
     /**
-     * 聚合写入的 EventBus 地址<b>前缀</b>（裸字符串，不走 {@code DatabaseEvent} 归并机制）。
-     * <p>
-     * 实际地址带分片后缀：{@code database.mongo.bulk_upsert.{shard}}，
-     * 由 {@link MongoShardRouter#bulkAddress(int)} 统一构造。调用方不要直接用本常量投递。
+     * 聚合写入的 EventBus 地址前缀。
      */
     public static final String ADDRESS = "database.mongo.bulk_upsert";
 
     private final MongoClient mongoClient;
-
-    /**
-     * 分片写串行化门闸（与单条写路径共用同一实例）。
-     */
     private final ShardWriteGate writeGate;
-
-    /** 单 collection 攒够多少条立即 flush。 */
     private final int maxBatchSize;
-
-    /** 全局缓冲条数上限（背压保护），达到立即强制 flush。 */
     private final int maxBufferSize;
-
-    /** bulkWrite 失败时的最大重试次数。 */
     private final int maxRetries;
-
-    /**
-     * 最终失败的持久化 WAL（null = 禁用，退回「丢弃 + 告警」旧语义）。
-     * <p>超过临界水位后 isReadOnly 置位，{@link #offer} 快速拒绝新异步写。</p>
-     */
     private final BulkUpsertFailureStore failureStore;
 
     private FenceRejectionListener fenceRejectionListener;
 
     /**
-     * 待写入缓冲：collection → 操作列表。
-     * <p>仅由所属 Verticle Context 线程访问，普通 HashMap 即可。</p>
+     * 待写入缓冲：collection → (docKey → CoalescedOp)。
+     * <p>使用 LinkedHashMap 保持入队顺序，同 key 原地合并。</p>
      */
-    private Map<String, List<PendingOp>> pending = new HashMap<>();
+    private Map<String, LinkedHashMap<String, CoalescedOp>> pending = new HashMap<>();
 
-    /** 当前缓冲累计的操作条数。 */
+    /** 当前缓冲累计的唯一文档操作条数。 */
     private int pendingCount = 0;
 
-    /** flush 进行中标志（防止 await 让出期间重入）。 */
+    /** flush 进行中标志（while 循环排空期间防重入）。 */
     private boolean flushing = false;
 
-    /** 只读拒绝的日志节流（上次打印时间戳，避免 MongoDB 故障期间刷屏）。 */
+    /** 单调递增的分片内提交序号（调用方未显式指定 seq 时自动分配）。 */
+    private long localSeqGen = 0L;
+
+    /** 只读拒绝的日志节流。 */
     private long lastReadOnlyLogMs;
 
     public BulkUpsertAggregator(Vertx vertx, MongoClient mongoClient,
@@ -147,38 +114,33 @@ public class BulkUpsertAggregator {
     }
 
     /**
-     * 接收一条写操作并入缓冲。
-     * <p>仅支持 {@code MONGO_OP_UPDATE_ONE}（玩家存档主力）；其余类型记录告警并忽略
-     * （应走 {@code MONGO_OPERATE} 单条路径，不进聚合）。</p>
-     * <p>只读保护生效期间（失败 WAL 超临界水位）快速拒绝，避免 WAL 无界增长。</p>
-     *
-     * @param msg MongoDB 操作消息
+     * 接收一条写操作并入缓冲（兼容 fire-and-forget 入口）。
      */
     public void offer(PbMongoOperateMsg msg) {
+        submit(msg);
+    }
+
+    /**
+     * 提交一条写操作并返回持久化回执 Future（seq/receipt + 持久化 ACK）。
+     */
+    public Future<WriteReceipt> submit(PbMongoOperateMsg msg) {
         if (msg == null) {
-            return;
-        }
-        if (isReadOnly()) {
-            rejectReadOnly(msg.getCollection());
-            return;
+            return Future.succeededFuture(new WriteReceipt(0L, 0L, 0L, AckStatus.REJECTED));
         }
         JsonObject query = MongoOperateMsgBuilder.parseQuery(msg);
         JsonObject update = MongoOperateMsgBuilder.parseUpdate(msg);
         if (query == null || update == null) {
-            log.warn("bulk upsert 缺少 query/update，已忽略, collection: {}, op: {}",
+            log.warn("bulk upsert 缺少 query/update，已拒绝, collection: {}, op: {}",
                     msg.getCollection(), msg.getOperation());
-            return;
+            return Future.succeededFuture(new WriteReceipt(0L, 0L, 0L, AckStatus.REJECTED));
         }
-        offerRaw(msg.getCollection(), query, update);
+        long seq = msg.getSeq() > 0L ? msg.getSeq() : extractSeq(update, ++localSeqGen);
+        boolean cumulative = msg.getCumulative() || isCumulative(update);
+        return submitRaw(msg.getCollection(), query, update, query.containsKey("ownerEpoch"), seq, cumulative);
     }
 
     /**
      * 直接以 (collection, query, update) 入缓冲。
-     * <p>供 WAL 回放路径注入（跳过 proto 解析），与 {@link #offer} 共享全部背压/批量逻辑。</p>
-     *
-     * @param collection 集合名
-     * @param query      更新条件（含 _id）
-     * @param update     更新操作（含 $set 等）
      */
     public void offerRaw(String collection, JsonObject query, JsonObject update) {
         offerRaw(collection, query, update, query != null && query.containsKey("ownerEpoch"));
@@ -188,71 +150,116 @@ public class BulkUpsertAggregator {
      * @param fenced true 时 matchedCount 不足会逐条复核，fence 拒绝不进 WAL
      */
     public void offerRaw(String collection, JsonObject query, JsonObject update, boolean fenced) {
-        BulkOperation op = BulkOperation.createUpdate(query, update);
-        List<PendingOp> ops = pending.computeIfAbsent(collection, k -> new ArrayList<>());
-        ops.add(new PendingOp(op, fenced, query));
-        pendingCount++;
-
-        // 背压：全局缓冲超限，立即强制 flush
-        if (pendingCount >= maxBufferSize) {
-            flush();
-            return;
-        }
-        // 单 collection 达批量阈值，立即 flush
-        if (ops.size() >= maxBatchSize) {
-            flush();
-        }
+        long seq = extractSeq(update, ++localSeqGen);
+        submitRaw(collection, query, update, fenced, seq, isCumulative(update));
     }
 
-    /** 只读保护是否生效（失败 WAL 超临界水位）。 */
+    /**
+     * 提交 (collection, query, update, seq) 并返回回执 Future。
+     */
+    public Future<WriteReceipt> submitRaw(String collection, JsonObject query, JsonObject update,
+                                          boolean fenced, long seq, boolean cumulative) {
+        long attrVersion = extractAttrVersion(update);
+        if (isReadOnly()) {
+            rejectReadOnly(collection);
+            return Future.succeededFuture(new WriteReceipt(seq, attrVersion, 0L, AckStatus.REJECTED));
+        }
+        JsonObject cleanUpdate = stripInternalMeta(update);
+        String docKey = docKeyOf(query);
+        Promise<WriteReceipt> promise = Promise.promise();
+        Waiter waiter = new Waiter(seq, attrVersion, promise);
+
+        LinkedHashMap<String, CoalescedOp> collMap = pending.computeIfAbsent(collection, k -> new LinkedHashMap<>());
+        CoalescedOp existing = collMap.get(docKey);
+        if (existing == null) {
+            CoalescedOp created = new CoalescedOp(collection, docKey, query.copy(), cleanUpdate,
+                    fenced, seq, attrVersion, cumulative);
+            created.waiters.add(waiter);
+            collMap.put(docKey, created);
+            pendingCount++;
+        } else {
+            existing.mergeInOrder(query, cleanUpdate, fenced, seq, attrVersion, cumulative, waiter);
+        }
+
+        if (pendingCount >= maxBufferSize || collMap.size() >= maxBatchSize) {
+            flush();
+        }
+        return promise.future();
+    }
+
+    /**
+     * 供同分片同步单条写（如 {@code saveNow}）在进入 {@link ShardWriteGate} 前调用：
+     * 原子摘除同一 {@code (collection, _id)} 尚未 flush 的缓冲项，以便调用方将其旧增量字段并入新批，
+     * 并在单条写完成后一并触发回执。
+     */
+    public CoalescedOp drainPendingForKey(String collection, JsonObject query) {
+        if (collection == null || query == null || pending.isEmpty()) {
+            return null;
+        }
+        LinkedHashMap<String, CoalescedOp> collMap = pending.get(collection);
+        if (collMap == null || collMap.isEmpty()) {
+            return null;
+        }
+        String docKey = docKeyOf(query);
+        CoalescedOp removed = collMap.remove(docKey);
+        if (removed != null) {
+            pendingCount = Math.max(0, pendingCount - 1);
+            if (collMap.isEmpty()) {
+                pending.remove(collection);
+            }
+        }
+        return removed;
+    }
+
+    /** 只读保护是否生效（失败 WAL 超临界水位或已损坏）。 */
     public boolean isReadOnly() {
-        return failureStore != null && failureStore.isReadOnly();
+        return failureStore != null && failureStore.isRejectingWrites();
     }
 
-    /** 只读拒绝：计数 + 节流日志（MongoDB 故障期间拒绝量巨大，1s 一条足够定位）。 */
+    /** 只读拒绝：计数 + 节流日志。 */
     private void rejectReadOnly(String collection) {
         MetricsManager.increment(MongoDbMetric.READONLY_REJECTED, "collection", collection);
         long now = System.currentTimeMillis();
         if (now - lastReadOnlyLogMs > 1000L) {
             lastReadOnlyLogMs = now;
-            log.warn("失败 WAL 超临界水位，异步存档进入只读保护（快速拒绝）, collection: {}；"
-                    + "WAL 回放排空后自动恢复", collection);
+            log.warn("失败 WAL 处于只读/损坏保护态，拒绝存档写入, collection: {}；"
+                    + "WAL 回放排空且恢复健康后自动解除", collection);
         }
     }
 
     /**
      * 将当前缓冲合并写入 MongoDB（按 collection 分组 bulkWrite）。
-     * <p>由定时器周期调用，或在 {@link #offer} 中达阈值时触发。</p>
+     * <p>若在 {@code writeGate.runExclusive} 挂起期间又有新操作入队，循环继续排空，绝不丢失触发信号。</p>
      */
     public void flush() {
         if (flushing || pending.isEmpty()) {
             return;
         }
         flushing = true;
-        // swap：先取出当前缓冲快照，后续 await 让出期间的新 offer 写入新缓冲
-        Map<String, List<PendingOp>> batch = pending;
-        int batchCount = pendingCount;
-        pending = new HashMap<>();
-        pendingCount = 0;
-
-        long start = System.currentTimeMillis();
         try {
-            // 与单条写共用门闸：本批次写入期间，同分片的 saveNow 单条写会排队等待，
-            // 避免「微批里的旧值」与「单条写的新值」乱序落库。
-            writeGate.runExclusive(() -> {
-                for (Map.Entry<String, List<PendingOp>> e : batch.entrySet()) {
-                    bulkWriteWithRetry(e.getKey(), e.getValue());
+            while (!pending.isEmpty()) {
+                Map<String, LinkedHashMap<String, CoalescedOp>> batch = pending;
+                int batchCount = pendingCount;
+                pending = new HashMap<>();
+                pendingCount = 0;
+
+                long start = System.currentTimeMillis();
+                writeGate.runExclusive(() -> {
+                    for (Map.Entry<String, LinkedHashMap<String, CoalescedOp>> e : batch.entrySet()) {
+                        if (!e.getValue().isEmpty()) {
+                            bulkWriteWithRetry(e.getKey(), new ArrayList<>(e.getValue().values()));
+                        }
+                    }
+                    return null;
+                });
+                long cost = System.currentTimeMillis() - start;
+                MetricsManager.increment(MongoDbMetric.BULK_FLUSH_COUNT);
+                MetricsManager.cachedSummary(MongoDbMetric.BULK_BATCH_SIZE).record(batchCount);
+                MetricsManager.recordMongoDbDuration("bulk_upsert", "all", cost);
+                if (log.isDebugEnabled()) {
+                    log.debug("bulk flush 完成, 合并条数: {}, 集合数: {}, 耗时: {}ms",
+                            batchCount, batch.size(), cost);
                 }
-                return null;
-            });
-            long cost = System.currentTimeMillis() - start;
-            MetricsManager.increment(MongoDbMetric.BULK_FLUSH_COUNT);
-            // 批量大小分布（看板确认 max-batch-size 定标是否合理）
-            MetricsManager.cachedSummary(MongoDbMetric.BULK_BATCH_SIZE).record(batchCount);
-            MetricsManager.recordMongoDbDuration("bulk_upsert", "all", cost);
-            if (log.isDebugEnabled()) {
-                log.debug("bulk flush 完成, 合并条数: {}, 集合数: {}, 耗时: {}ms",
-                        batchCount, batch.size(), cost);
             }
         } finally {
             flushing = false;
@@ -260,98 +267,292 @@ public class BulkUpsertAggregator {
     }
 
     /**
-     * 对单个 collection 执行 bulkWrite，失败时指数退避重试。
-     * <p>退避用 {@code PmFuture.await(vertx.timer)}（Vert.x 感知挂起，让出 TaskQueue 调度名额）；
-     * 本方法运行在所属 Verticle 的 TaskQueue 上（裸 consumer / 定时器回调触发），
-     * 若用 {@code Thread.sleep} 会占住调度名额阻塞同队后续消息。</p>
+     * 回放失败 WAL 中残留的条目：直接经 {@link ShardWriteGate} 写入 MongoDB 并验证 APPLIED，
+     * <b>仅移除已证明提交的前缀</b>，杜绝「交接进内存即删 WAL」导致的断电丢数据。
      *
-     * @param collection 集合名
-     * @param ops        该集合的批量操作
+     * @return 本轮成功确认提交并从 WAL 移除的条目数
      */
-    private void bulkWriteWithRetry(String collection, List<PendingOp> pendingOps) {
-        List<BulkOperation> ops = new ArrayList<>(pendingOps.size());
-        for (PendingOp pendingOp : pendingOps) {
-            ops.add(pendingOp.operation);
+    public int replayFailureWal() {
+        if (failureStore == null || !failureStore.hasPending() || failureStore.isCorrupted()) {
+            return 0;
         }
+        return failureStore.replayWithAck(this::replaySingleWalEntry);
+    }
+
+    private AckStatus replaySingleWalEntry(PersistedEntry entry) {
+        return writeGate.runExclusive(() -> {
+            int attempt = 0;
+            while (true) {
+                try {
+                    JsonObject body = UpdateOperators.requireOperators(entry.update());
+                    MongoClientUpdateResult res = PmFuture.await(
+                            mongoClient.updateCollection(entry.collection(), entry.query(), body));
+                    long matched = res == null ? 0L : res.getDocMatched();
+                    if (matched > 0L) {
+                        return AckStatus.APPLIED;
+                    }
+                    return classifyZeroMatchOnReplay(entry.collection(), entry.query(), entry.update());
+                } catch (Throwable t) {
+                    if (isTerminalReplayFailure(t)) {
+                        log.error("WAL 回放条目无法按原样重试，将隔离, collection: {}, error: {}",
+                                entry.collection(), t.toString());
+                        return AckStatus.NON_RETRYABLE;
+                    }
+                    attempt++;
+                    if (attempt > maxRetries) {
+                        throw new IllegalStateException("WAL replay updateCollection failed: " + t.getMessage(), t);
+                    }
+                    VertxUtil.sleep(Math.min(100L * (1L << (attempt - 1)), 2000L));
+                }
+            }
+        });
+    }
+
+    private AckStatus classifyZeroMatchOnReplay(String collection, JsonObject query, JsonObject update) {
+        JsonObject idQuery = identityQuery(query);
+        JsonObject doc = PmFuture.await(mongoClient.findOne(collection, idQuery, PublishedState.projection()));
+        long epoch = 0L;
+        Long queryEpoch = numberAsLong(query, "ownerEpoch");
+        if (queryEpoch != null) {
+            epoch = queryEpoch.longValue();
+        }
+        return switch (org.playmore.common.attr.AttrUpdateGuard.classify(doc, update, epoch)) {
+            case APPLIED -> AckStatus.APPLIED;
+            case CONFLICT -> AckStatus.CONFLICT;
+            // 旧布局吃不下这条增量。留在主 WAL 会永远堵住后面的条目，隔离后由在线玩家的迁移写负责当前内存。
+            case NEED_MIGRATION -> AckStatus.NON_RETRYABLE;
+            case RETRY -> AckStatus.FAILED;
+        };
+    }
+
+    private static boolean isTerminalReplayFailure(Throwable error) {
+        return error instanceof IllegalArgumentException || PersistWriteClassifier.nonRetryable(error);
+    }
+
+    /**
+     * 对单个 collection 执行 bulkWrite，失败时指数退避重试；最终结果驱动每条 CoalescedOp 的回执。
+     */
+    private void bulkWriteWithRetry(String collection, List<CoalescedOp> pendingOps) {
+        pendingOps = rejectIllegal(collection, pendingOps);
+        if (pendingOps.isEmpty()) {
+            return;
+        }
+        List<BulkOperation> ops = toBulkOps(pendingOps);
         int attempt = 0;
         while (true) {
             try {
-                MongoClientBulkWriteResult result = PmFuture.await(mongoClient.bulkWrite(collection, ops));
-                long matched = result == null ? 0L : result.getMatchedCount();
-                if (matched != ops.size()) {
-                    recheckFenced(collection, pendingOps, matched);
+                long matched = ops.size();
+                if (!ops.isEmpty()) {
+                    MongoClientBulkWriteResult result = PmFuture.await(mongoClient.bulkWriteWithOptions(
+                            collection, ops, new BulkWriteOptions().setOrdered(false)));
+                    matched = result == null ? 0L : result.getMatchedCount();
                 }
+                settle(collection, pendingOps, java.util.Set.of(), java.util.Set.of(), matched);
                 MetricsManager.increment(MongoDbMetric.BULK_OPS, "collection", collection);
                 if (attempt > 0) {
                     MetricsManager.increment(MongoDbMetric.BULK_RETRY_SUCCESS, "collection", collection);
                 }
                 return;
             } catch (Throwable t) {
-                attempt++;
-                if (attempt > maxRetries) {
-                    // 重试超限：优先写入失败 WAL（重启/回放重试兜底，禁止静默蒸发）；
-                    // WAL 禁用/只读/写失败时退回「丢弃 + ERROR 告警」旧语义
-                    MetricsManager.increment(MongoDbMetric.BULK_FLUSH_FAIL, "collection", collection);
-                    boolean persisted = false;
-                    if (failureStore != null) {
-                        try {
-                            for (BulkOperation op : ops) {
-                                // UPDATE 型操作：filter = query，document = update（vertx-mongo 契约）
-                                persisted = failureStore.append(collection, op.getFilter(), op.getDocument())
-                                        || persisted;
-                            }
-                        } catch (Throwable walEx) {
-                            log.error("失败 WAL 追加异常: {}", walEx.getMessage());
+                PersistWriteClassifier.BulkErrors bulkErrors = PersistWriteClassifier.classifyBulk(t);
+                if (bulkErrors != null && !bulkErrors.retryAll()) {
+                    java.util.Set<Integer> invalid = new java.util.HashSet<>();
+                    java.util.Set<Integer> retryable = new java.util.HashSet<>();
+                    for (var entry : bulkErrors.byIndex().entrySet()) {
+                        if (entry.getValue() instanceof PersistWriteClassifier.WriteOutcome.Invalid) {
+                            invalid.add(entry.getKey());
+                        } else if (entry.getValue() instanceof PersistWriteClassifier.WriteOutcome.Retryable) {
+                            retryable.add(entry.getKey());
                         }
                     }
-                    if (persisted) {
-                        log.error("bulk upsert 最终失败（已持久化到失败 WAL，待回放）, collection: {}, ops: {}, "
-                                        + "retries: {}, walBytes: {}, error: {}",
-                                collection, ops.size(), attempt - 1,
+                    List<CoalescedOp> retryOps = settle(collection, pendingOps, invalid, retryable,
+                            PersistWriteClassifier.matchedCount(t));
+                    if (retryOps.isEmpty()) {
+                        return;
+                    }
+                    pendingOps = retryOps;
+                    ops = toBulkOps(retryOps);
+                    t = bulkErrors.byIndex().values().iterator().next() instanceof PersistWriteClassifier.WriteOutcome.Retryable retry
+                            ? retry.cause() : t;
+                }
+                if (PersistWriteClassifier.nonRetryable(t)) {
+                    List<CoalescedOp> open = unfinished(pendingOps);
+                    MetricsManager.increment(MongoDbMetric.BULK_FLUSH_FAIL, "collection", collection);
+                    log.error("bulk upsert 更新本身非法，不写入失败 WAL, collection: {}, ops: {}, error: {}",
+                            collection, open.size(), t.toString());
+                    for (CoalescedOp op : open) {
+                        op.completeAll(AckStatus.NON_RETRYABLE, 0L);
+                    }
+                    return;
+                }
+                attempt++;
+                if (attempt > maxRetries) {
+                    List<CoalescedOp> open = unfinished(pendingOps);
+                    if (open.isEmpty()) {
+                        return;
+                    }
+                    MetricsManager.increment(MongoDbMetric.BULK_FLUSH_FAIL, "collection", collection);
+                    AppendReceipt walReceipt = AppendReceipt.failed();
+                    if (failureStore != null) {
+                        try {
+                            List<FailureEntry> entries = new ArrayList<>(open.size());
+                            for (CoalescedOp op : open) {
+                                entries.add(new FailureEntry(collection, op.query, op.update));
+                            }
+                            walReceipt = failureStore.appendBatchWithAck(entries);
+                        } catch (Throwable walEx) {
+                            log.error("失败 WAL 批量追加异常: {}", walEx.getMessage(), walEx);
+                        }
+                    }
+                    if (walReceipt.isDurable()) {
+                        log.error("bulk upsert 最终失败（已 Group Force 持久化到分片失败 WAL，状态=DURABLE）, collection: {}, ops: {}, "
+                                        + "retries: {}, walSeq: [{}, {}], walBytes: {}, error: {}",
+                                collection, open.size(), attempt - 1,
+                                walReceipt.firstSeq(), walReceipt.lastSeq(),
                                 failureStore == null ? -1 : failureStore.sizeBytes(), t.getMessage());
+                        for (CoalescedOp op : open) {
+                            op.completeAll(AckStatus.DURABLE, walReceipt.lastSeq());
+                        }
                     } else {
-                        log.error("bulk upsert 最终失败（WAL 不可用，已丢弃！依赖 saveNow+WAL+停服全量存档兜底）, "
+                        AckStatus failStatus = walReceipt.status() == AckStatus.REJECTED
+                                ? AckStatus.REJECTED : AckStatus.FAILED;
+                        log.error("bulk upsert 最终失败且 WAL 未能收下（status={}，绝不伪造成功回执）, "
                                         + "collection: {}, ops: {}, retries: {}, error: {}",
-                                collection, ops.size(), attempt - 1, t);
+                                failStatus, collection, open.size(), attempt - 1, t);
+                        for (CoalescedOp op : open) {
+                            op.completeAll(failStatus, 0L);
+                        }
                     }
                     return;
                 }
                 MetricsManager.increment(MongoDbMetric.BULK_RETRY_ATTEMPT, "collection", collection);
-                // 指数退避：Vert.x 感知挂起（让出调度名额），禁止裸 Thread.sleep
                 VertxUtil.sleep(Math.min(100L * (1L << (attempt - 1)), 2000L));
             }
         }
     }
 
     /**
-     * matchedCount 不足时，只复核带 fence 标记的 op（docs/refactor/52 §10.5.1）。
-     * fence 拒绝记指标并回调，不进失败 WAL。
+     * 更新文档本身非法时只回绝这一条，不能让它拖住同批其它文档。
      */
-    private void recheckFenced(String collection, List<PendingOp> pendingOps, long matched) {
+    private List<CoalescedOp> rejectIllegal(String collection, List<CoalescedOp> pendingOps) {
+        List<CoalescedOp> accepted = new ArrayList<>(pendingOps.size());
+        for (CoalescedOp pendingOp : pendingOps) {
+            try {
+                UpdateOperators.requireOperators(pendingOp.update);
+                accepted.add(pendingOp);
+            } catch (IllegalArgumentException ex) {
+                log.error("bulk upsert 更新含非操作符字段，不写入失败 WAL, collection: {}, id: {}, error: {}",
+                        collection, pendingOp.query == null ? null : pendingOp.query.getValue("_id"), ex.getMessage());
+                pendingOp.completeAll(AckStatus.NON_RETRYABLE, 0L);
+            }
+        }
+        return accepted;
+    }
+
+    private static List<CoalescedOp> unfinished(List<CoalescedOp> pendingOps) {
+        List<CoalescedOp> open = new ArrayList<>(pendingOps.size());
+        for (CoalescedOp op : pendingOps) {
+            if (!op.isCompleted()) {
+                open.add(op);
+            }
+        }
+        return open;
+    }
+
+    private static List<BulkOperation> toBulkOps(List<CoalescedOp> pendingOps) {
+        List<BulkOperation> ops = new ArrayList<>(pendingOps.size());
+        for (CoalescedOp pendingOp : pendingOps) {
+            JsonObject update = UpdateOperators.requireOperators(pendingOp.update);
+            ops.add(BulkOperation.createUpdate(pendingOp.query, update));
+        }
+        return ops;
+    }
+
+    /**
+     * 成功分支和出错分支共用。返回还要重试的条；其余已经回执。
+     */
+    private List<CoalescedOp> settle(String collection, List<CoalescedOp> pendingOps,
+                                     java.util.Set<Integer> invalid, java.util.Set<Integer> retryable, long matched) {
+        List<BulkWriteSettlement.Decision> decisions = BulkWriteSettlement.decide(
+                pendingOps.size(), invalid, retryable, matched);
+        List<CoalescedOp> retry = new ArrayList<>();
+        List<CoalescedOp> recheck = new ArrayList<>();
+        for (int i = 0; i < decisions.size(); i++) {
+            CoalescedOp op = pendingOps.get(i);
+            switch (decisions.get(i)) {
+                case APPLIED -> op.completeAll(AckStatus.APPLIED, 0L);
+                case NON_RETRYABLE -> op.completeAll(AckStatus.NON_RETRYABLE, 0L);
+                case RETRY -> retry.add(op);
+                case RECHECK -> recheck.add(op);
+            }
+        }
+        if (!recheck.isEmpty()) {
+            recheckFenced(collection, recheck, Math.max(matched, 0L));
+            for (CoalescedOp op : recheck) {
+                if (op.resolvedStatus == null) {
+                    log.error("bulk 复核无法证明已写入，不记 APPLIED, collection: {}, id: {}",
+                            collection, op.query == null ? null : op.query.getValue("_id"));
+                    op.completeAll(AckStatus.FAILED, 0L);
+                } else {
+                    op.completeAll(op.resolvedStatus, 0L);
+                }
+            }
+        }
+        return retry;
+    }
+
+    /**
+     * matchedCount 不足时，复核带 fence 或版本守卫的 op。
+     */
+    private void recheckFenced(String collection, List<CoalescedOp> pendingOps, long matched) {
         MetricsManager.increment(LockMetric.BULK_RECHECK_TOTAL, "collection", collection);
-        log.warn("bulkWrite matchedCount={} ops={}，开始复核 fenced 操作, collection: {}",
+        log.warn("bulkWrite matchedCount={} ops={}，开始复核操作状态, collection: {}",
                 matched, pendingOps.size(), collection);
-        for (PendingOp pendingOp : pendingOps) {
-            if (!pendingOp.fenced || pendingOp.query == null) {
+        for (CoalescedOp pendingOp : pendingOps) {
+            if (pendingOp.query == null) {
                 continue;
             }
-            JsonObject idQuery = identityQuery(pendingOp.query);
-            JsonObject fields = new JsonObject()
-                    .put("ownerEpoch", 1)
-                    .put("lastPermitSeq", 1)
-                    .put("lockLeaseAt", 1)
-                    .put("businessVersion", 1);
-            JsonObject doc = PmFuture.await(mongoClient.findOne(collection, idQuery, fields));
-            FencingToken token = tokenFromQuery(pendingOp.query);
-            FencedWriteRejectedException.Reason reason = MongoFenceFilter.classify(doc, token);
-            if (reason == FencedWriteRejectedException.Reason.UNKNOWN && doc != null) {
+            boolean hasVersionGuard = pendingOp.attrVersion > 0L;
+            if (!pendingOp.fenced && !hasVersionGuard) {
                 continue;
             }
-            MetricsManager.increment(LockMetric.STORE_FENCE_REJECTED_TOTAL, "reason", reason.name());
-            if (fenceRejectionListener != null) {
-                fenceRejectionListener.onRejected(collection, pendingOp.query, reason);
-            } else {
-                log.warn("fenced bulk write rejected, collection: {}, reason: {}", collection, reason);
+            try {
+                JsonObject idQuery = identityQuery(pendingOp.query);
+                JsonObject doc = PmFuture.await(mongoClient.findOne(collection, idQuery, PublishedState.projection()));
+                if (pendingOp.fenced) {
+                    FencingToken token = tokenFromQuery(pendingOp.query);
+                    FencedWriteRejectedException.Reason reason = MongoFenceFilter.classify(doc, token);
+                    if (reason != FencedWriteRejectedException.Reason.UNKNOWN || doc == null) {
+                        pendingOp.resolvedStatus = AckStatus.CONFLICT;
+                        MetricsManager.increment(LockMetric.STORE_FENCE_REJECTED_TOTAL, "reason", reason.name());
+                        if (fenceRejectionListener != null) {
+                            fenceRejectionListener.onRejected(collection, pendingOp.query, reason);
+                        } else {
+                            log.warn("fenced bulk write rejected, collection: {}, reason: {}", collection, reason);
+                        }
+                        continue;
+                    }
+                }
+                if (hasVersionGuard) {
+                    long epoch = 0L;
+                    Long queryEpoch = numberAsLong(pendingOp.query, "ownerEpoch");
+                    if (queryEpoch != null) {
+                        epoch = queryEpoch.longValue();
+                    }
+                    AttrUpdateGuard.Verdict verdict = AttrUpdateGuard.classify(
+                            doc, pendingOp.update, epoch);
+                    pendingOp.resolvedStatus = switch (verdict) {
+                        case APPLIED -> AckStatus.APPLIED;
+                        case NEED_MIGRATION, CONFLICT -> AckStatus.CONFLICT;
+                        case RETRY -> AckStatus.FAILED;
+                    };
+                } else {
+                    pendingOp.resolvedStatus = AckStatus.APPLIED;
+                }
+            } catch (Throwable t) {
+                log.error("bulk 复核读档失败，不记 APPLIED, collection: {}, id: {}, error: {}",
+                        collection, pendingOp.query.getValue("_id"), t.toString());
+                pendingOp.resolvedStatus = AckStatus.FAILED;
             }
         }
     }
@@ -363,18 +564,20 @@ public class BulkUpsertAggregator {
         JsonObject copy = query.copy();
         copy.remove("ownerEpoch");
         copy.remove("lastPermitSeq");
+        copy.remove("attrVersion");
+        copy.remove("$or");
         return copy;
     }
 
     private static FencingToken tokenFromQuery(JsonObject query) {
-        Long epoch = query.getLong("ownerEpoch");
+        Long epoch = numberAsLong(query, "ownerEpoch");
         if (epoch == null) {
             return null;
         }
         long permitSeq = 0L;
         Object permit = query.getValue("lastPermitSeq");
         if (permit instanceof JsonObject nested && nested.containsKey("$lte")) {
-            Long v = nested.getLong("$lte");
+            Long v = numberAsLong(nested, "$lte");
             permitSeq = v == null ? 0L : v;
         } else if (permit instanceof Number n) {
             permitSeq = n.longValue();
@@ -390,6 +593,179 @@ public class BulkUpsertAggregator {
         return pendingCount;
     }
 
-    private record PendingOp(BulkOperation operation, boolean fenced, JsonObject query) {
+    // ==================== 内部工具与同 key 合并模型 ====================
+
+    private static String docKeyOf(JsonObject query) {
+        if (query == null) {
+            return "";
+        }
+        Object id = query.getValue("_id");
+        return id != null ? String.valueOf(id) : query.encode();
+    }
+
+    private static Long numberAsLong(JsonObject obj, String key) {
+        if (obj == null || key == null) {
+            return null;
+        }
+        Object val = obj.getValue(key);
+        return val instanceof Number n ? n.longValue() : null;
+    }
+
+    private static long extractAttrVersion(JsonObject update) {
+        if (update == null) {
+            return 0L;
+        }
+        Long v = numberAsLong(update.getJsonObject("$set"), "attrVersion");
+        return v == null ? 0L : v.longValue();
+    }
+
+    private static long extractSeq(JsonObject update, long fallback) {
+        if (update == null) {
+            return fallback;
+        }
+        Long s = numberAsLong(update, "_seq");
+        if (s != null && s > 0L) {
+            return s.longValue();
+        }
+        long ver = extractAttrVersion(update);
+        return ver > 0L ? ver : fallback;
+    }
+
+    private static JsonObject stripInternalMeta(JsonObject update) {
+        if (update == null) {
+            return new JsonObject();
+        }
+        JsonObject copy = update.copy();
+        copy.remove("_seq");
+        copy.remove("_cumulative");
+        return copy;
+    }
+
+    private static boolean isCumulative(JsonObject update) {
+        return update != null && Boolean.TRUE.equals(update.getBoolean("_cumulative"));
+    }
+
+    /**
+     * 合并两个增量更新（{@code newer} 覆盖 {@code older} 的同名字段，同时保留 {@code older} 独有的未确认字段）。
+     */
+    public static JsonObject mergeIncrementalUpdate(JsonObject older, JsonObject newer) {
+        if (older == null) {
+            return newer == null ? new JsonObject() : stripInternalMeta(newer);
+        }
+        if (newer == null) {
+            return stripInternalMeta(older);
+        }
+        return org.playmore.common.attr.AttrUpdateMerge.merge(stripInternalMeta(older), stripInternalMeta(newer));
+    }
+
+    private record Waiter(long seq, long attrVersion, Promise<WriteReceipt> promise) {
+    }
+
+    /**
+     * 同一 {@code (collection, docKey)} 在当前微批窗口内的归并操作。
+     */
+    public static final class CoalescedOp {
+        private final String collection;
+        private final String docKey;
+        private JsonObject query;
+        private JsonObject update;
+        private boolean fenced;
+        private long seq;
+        private long attrVersion;
+        private boolean cumulative;
+        private AckStatus resolvedStatus;
+        private boolean completed;
+        private final List<Waiter> waiters = new ArrayList<>(2);
+
+        CoalescedOp(String collection, String docKey, JsonObject query, JsonObject update,
+                    boolean fenced, long seq, long attrVersion, boolean cumulative) {
+            this.collection = collection;
+            this.docKey = docKey;
+            this.query = query;
+            this.update = update;
+            this.fenced = fenced;
+            this.seq = seq;
+            this.attrVersion = attrVersion;
+            this.cumulative = cumulative;
+        }
+
+        void mergeInOrder(JsonObject incomingQuery, JsonObject incomingUpdate, boolean incomingFenced,
+                          long incomingSeq, long incomingVersion, boolean incomingCumulative, Waiter waiter) {
+            boolean incomingIsNewer = (incomingVersion > 0L && this.attrVersion > 0L)
+                    ? incomingVersion >= this.attrVersion
+                    : incomingSeq >= this.seq;
+            boolean cumulativeBatch = this.cumulative || incomingCumulative;
+            if (cumulativeBatch) {
+                // 累计写的新文档已经包含当时的全部脏字段，深度合并会把旧 $unset 和加回的 $set 叠在一起。
+                this.cumulative = true;
+                if (incomingIsNewer) {
+                    this.update = incomingUpdate.copy();
+                    if (incomingQuery != null) {
+                        this.query = incomingQuery.copy();
+                    }
+                    this.seq = Math.max(this.seq, incomingSeq);
+                    this.attrVersion = Math.max(this.attrVersion, incomingVersion);
+                }
+            } else if (incomingIsNewer) {
+                this.update = mergeIncrementalUpdate(this.update, incomingUpdate);
+                if (incomingQuery != null) {
+                    this.query = incomingQuery.copy();
+                }
+                this.seq = Math.max(this.seq, incomingSeq);
+                this.attrVersion = Math.max(this.attrVersion, incomingVersion);
+            } else {
+                // 乱序迟到的旧批次：只补齐新批未包含的旧字段，绝不回退版本号与查询守卫
+                JsonObject merged = mergeIncrementalUpdate(incomingUpdate, this.update);
+                if (this.attrVersion > 0L) {
+                    JsonObject set = merged.getJsonObject("$set");
+                    if (set != null) {
+                        set.put("attrVersion", this.attrVersion);
+                    }
+                }
+                this.update = merged;
+            }
+            this.fenced |= incomingFenced;
+            if (waiter != null) {
+                this.waiters.add(waiter);
+            }
+        }
+
+        /**
+         * 单条写吸收微批时走和 {@link #mergeInOrder} 相同的规则。
+         * 任一侧是累计写时整份取较新的那份。
+         */
+        public JsonObject absorbIncoming(JsonObject incomingUpdate, long incomingSeq, long incomingVersion,
+                                         boolean incomingCumulative) {
+            mergeInOrder(null, stripInternalMeta(incomingUpdate), this.fenced, incomingSeq, incomingVersion,
+                    incomingCumulative, null);
+            return update;
+        }
+
+        public JsonObject update() {
+            return update;
+        }
+
+        public JsonObject query() {
+            return query;
+        }
+
+        public long seq() {
+            return seq;
+        }
+
+        public long attrVersion() {
+            return attrVersion;
+        }
+
+        public boolean isCompleted() {
+            return completed;
+        }
+
+        public void completeAll(AckStatus status, long walSeq) {
+            completed = true;
+            for (Waiter w : waiters) {
+                w.promise().tryComplete(new WriteReceipt(w.seq(), w.attrVersion(), walSeq, status));
+            }
+        }
     }
 }

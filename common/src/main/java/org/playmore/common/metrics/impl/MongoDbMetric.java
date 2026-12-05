@@ -29,6 +29,8 @@ public enum MongoDbMetric implements Metric {
     BULK_WAL_REPLAYED("mongodb.bulk.wal.replayed"),
     /** 失败 WAL 回放失败的条目数 */
     BULK_WAL_REPLAY_FAIL("mongodb.bulk.wal.replay.fail"),
+    /** 失败 WAL 中无法按原样重试、已移出主日志的条目数 */
+    BULK_WAL_QUARANTINE("mongodb.bulk.wal.quarantine"),
     /** 失败 WAL 文件字节数（Gauge） */
     BULK_WAL_BYTES("mongodb.bulk.wal.bytes"),
     /** 失败 WAL 最老条目年龄（Gauge，毫秒） */

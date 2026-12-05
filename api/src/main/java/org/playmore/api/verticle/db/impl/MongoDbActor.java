@@ -15,6 +15,7 @@ import org.playmore.api.verticle.BaseMongoActor;
 import org.playmore.api.verticle.db.BulkUpsertAggregator;
 import org.playmore.api.verticle.db.BulkUpsertFailureStore;
 import org.playmore.api.verticle.db.MongoShardRouter;
+import org.playmore.api.verticle.db.PersistWriteClassifier;
 import org.playmore.api.verticle.db.ShardWriteGate;
 import org.playmore.api.verticle.eventbus.event.impl.DatabaseEvent;
 import org.playmore.api.verticle.msg.MongoOperateMsgBuilder;
@@ -127,8 +128,8 @@ public class MongoDbActor extends BaseMongoActor {
         int maxBufferSize = AppConfig.getInt("mongodb.bulkUpsert.max-buffer-size", 2000);
         int maxRetries = AppConfig.getInt("mongodb.bulkUpsert.max-retries", 3);
 
-        // 最终失败的持久化 WAL（重试超限不再静默丢弃；超临界水位触发只读保护 + CRITICAL）
-        failureStore = BulkUpsertFailureStore.fromConfig();
+        // 最终失败的分片独占持久化 WAL（重试超限不再静默丢弃；超临界水位或损坏触发只读保护 + CRITICAL）
+        failureStore = BulkUpsertFailureStore.fromConfig(shardIndex);
 
         // 聚合器与单条写共用同一个门闸：否则「微批 flush」与「单条 saveNow」会并发写同一文档，
         // 分片内的顺序保证只覆盖一半路径，等于没有保证。
@@ -138,12 +139,28 @@ public class MongoDbActor extends BaseMongoActor {
                 log.warn("fenced bulk write rejected, collection: {}, reason: {}, query: {}",
                         collection, reason, query));
 
-        // 每分片一个独立聚合地址：同一文档恒定落到同一分片的同一聚合器，
-        // 同窗口内的多次更新按入队顺序进同一个 bulkWrite（ordered=true 顺序执行）。
+        // 每分片一个独立聚合地址：同一文档恒定落到同一分片的同一聚合器。
+        // 同一文档在窗口内已合并成一条，bulkWrite 按文档并行（ordered=false）。
         String bulkAddress = MongoShardRouter.bulkAddress(shardIndex);
-        // 注册裸地址 consumer（fire-and-forget，不 reply）；body 经 InJvmMessageCodec 零拷贝传递
-        vertx.eventBus().<PbMongoOperateMsg>consumer(bulkAddress,
-                msg -> bulkAggregator.offer(msg.body()));
+        // 支持 fire-and-forget 与 request-reply（带 seq/receipt + 持久化 ACK）双模式
+        vertx.eventBus().<PbMongoOperateMsg>consumer(bulkAddress, msg -> {
+            Future<BulkUpsertFailureStore.WriteReceipt> receiptFuture = bulkAggregator.submit(msg.body());
+            if (msg.replyAddress() != null) {
+                receiptFuture.onComplete(ar -> {
+                    if (ar.succeeded() && ar.result() != null) {
+                        BulkUpsertFailureStore.WriteReceipt r = ar.result();
+                        msg.reply(new JsonObject()
+                                .put("seq", r.seq())
+                                .put("attrVersion", r.attrVersion())
+                                .put("walSeq", r.walSeq())
+                                .put("status", r.status().name()));
+                    } else {
+                        msg.reply(new JsonObject()
+                                .put("status", BulkUpsertFailureStore.AckStatus.FAILED.name()));
+                    }
+                });
+            }
+        });
 
         // 定时 flush（与 PlayerActor 200ms tick 解耦，更小的间隔保证延迟可控）
         // 入口级追踪统一由 TracedTimer 包装（每次 flush 一条 root trace）
@@ -151,8 +168,7 @@ public class MongoDbActor extends BaseMongoActor {
                 org.playmore.common.transport.util.TimerDefine.MongoBulkFlush, "shard-" + shardIndex,
                 id -> bulkAggregator.flush());
 
-        // 启动即回放残留的失败 WAL（上次运行遗留在文件中的最终失败操作）；
-        // 全部回放成功才清空文件（顺序回放 + $set 幂等，重放安全）
+        // 启动即回放残留的失败 WAL（直接写 Mongo 验证 APPLIED 后才移除前缀，绝不交接进内存即删 WAL）
         replayFailureWal();
 
         // 周期回放重试：MongoDB 恢复后自动排空 WAL 并解除只读保护（默认 60s 一次，仅在有积压时做事）
@@ -174,23 +190,21 @@ public class MongoDbActor extends BaseMongoActor {
     }
 
     /**
-     * 回放失败 WAL 中残留的条目（注入聚合器缓冲，随下个 flush 窗口落库）。
-     * <p>WAL 禁用 / 无积压时为空操作；回放中断（Mongo 仍故障）保留文件待下个周期。</p>
+     * 回放失败 WAL 中残留的条目（直接经门闸落库并确认 APPLIED 后才 compact 前缀）。
      */
     private void replayFailureWal() {
         if (failureStore == null || !failureStore.hasPending() || bulkAggregator == null) {
             return;
         }
-        int replayed = failureStore.replay((collection, query, update) ->
-                bulkAggregator.offerRaw(collection, query, update));
+        int replayed = bulkAggregator.replayFailureWal();
         if (replayed > 0) {
-            log.info("[wal-replay] 失败 WAL 回放 {} 条（shard={}），已注入微批缓冲", replayed, shardIndex);
+            log.info("[wal-replay] 失败 WAL 已确认回放并提交 {} 条（shard={}）", replayed, shardIndex);
         }
     }
 
     @Override
     public void stop() throws Exception {
-        // 优雅停服：先停定时器，再 flush 残留批次（确保停服前缓冲数据落盘），最后关 client
+        // 优雅停服：先停定时器，再 flush 残留批次（确保停服前缓冲数据落盘），最后关 WAL 与 client
         if (bulkFlushTimerId != -1) {
             vertx.cancelTimer(bulkFlushTimerId);
             bulkFlushTimerId = -1;
@@ -205,6 +219,9 @@ public class MongoDbActor extends BaseMongoActor {
             } catch (Exception e) {
                 log.error("[stop] 微批聚合器最终 flush 失败（残留批次将由失败 WAL 兜底）", e);
             }
+        }
+        if (failureStore != null) {
+            failureStore.close();
         }
         super.stop();
     }
@@ -221,8 +238,52 @@ public class MongoDbActor extends BaseMongoActor {
         if (msg.getOperation() == org.playmore.common.internal.proto.PbMongoOperation.MONGO_OP_COUNT) {
             return mongoOperateWithRetry(msg, 3);
         }
-        // 写操作经门闸串行：保证同一分片（即同一文档）按提交顺序落库
-        return writeGate.runExclusive(() -> mongoOperateWithRetry(msg, 3)); // 默认重试3次
+        // 同 key 单条写进入门闸前：若微批缓冲中存在同文档尚未 flush 的旧增量，
+        // 原子摘除并把旧增量字段合并进本次单条写，避免单条写越过尚未落库的微批。
+        BulkUpsertAggregator.CoalescedOp absorbed = null;
+        PbMongoOperateMsg effectiveMsg = msg;
+        if (bulkAggregator != null
+                && msg.getOperation() == org.playmore.common.internal.proto.PbMongoOperation.MONGO_OP_UPDATE_ONE) {
+            JsonObject query = MongoOperateMsgBuilder.parseQuery(msg);
+            absorbed = bulkAggregator.drainPendingForKey(msg.getCollection(), query);
+            if (absorbed != null) {
+                JsonObject incomingUpdate = MongoOperateMsgBuilder.parseUpdate(msg);
+                JsonObject set = incomingUpdate == null ? null : incomingUpdate.getJsonObject("$set");
+                Object versionValue = set == null ? null : set.getValue("attrVersion");
+                long incomingVersion = versionValue instanceof Number number ? number.longValue() : 0L;
+                boolean incomingCumulative = msg.getCumulative()
+                        || (incomingUpdate != null && Boolean.TRUE.equals(incomingUpdate.getBoolean("_cumulative")));
+                JsonObject mergedUpdate = absorbed.absorbIncoming(
+                        incomingUpdate, msg.getSeq(), incomingVersion, incomingCumulative);
+                effectiveMsg = msg.toBuilder()
+                        .setUpdate(mergedUpdate.encode())
+                        .clearBsonUpdate()
+                        .build();
+            }
+        }
+        final BulkUpsertAggregator.CoalescedOp toComplete = absorbed;
+        final PbMongoOperateMsg finalMsg = effectiveMsg;
+        return writeGate.runExclusive(() -> {
+            try {
+                Boolean ok = mongoOperateWithRetry(finalMsg, 3);
+                if (toComplete != null) {
+                    toComplete.completeAll(Boolean.TRUE.equals(ok)
+                            ? BulkUpsertFailureStore.AckStatus.APPLIED
+                            : BulkUpsertFailureStore.AckStatus.FAILED, 0L);
+                }
+                return ok;
+            } catch (Throwable t) {
+                if (toComplete != null) {
+                    BulkUpsertFailureStore.AckStatus st = UpdateGuardMissException.matches(t)
+                            ? BulkUpsertFailureStore.AckStatus.CONFLICT
+                            : PersistWriteClassifier.nonRetryable(t)
+                            ? BulkUpsertFailureStore.AckStatus.NON_RETRYABLE
+                            : BulkUpsertFailureStore.AckStatus.FAILED;
+                    toComplete.completeAll(st, 0L);
+                }
+                throw t;
+            }
+        });
     }
 
     /**
@@ -274,6 +335,17 @@ public class MongoDbActor extends BaseMongoActor {
                         throw miss;
                     }
                     throw new UpdateGuardMissException(t.getMessage(), t);
+                }
+                if (PersistWriteClassifier.nonRetryable(t)) {
+                    MetricsManager.increment(MongoDbMetric.OPERATION_FINAL_FAILURE, "operation", operation, "collection", collection);
+                    log.error("MongoDB 更新本身非法，不再重试, 操作: {}, 集合: {}, 错误: {}", operation, collection, t.toString());
+                    if (t instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    throw new IllegalStateException(t);
                 }
                 attempt++;
 

@@ -18,7 +18,6 @@ import org.playmore.common.transport.grpc.proxy.RpcMethodHandle;
 import org.playmore.common.transport.grpc.router.ServiceRouter;
 import org.playmore.common.transport.proto.RpcRequest;
 import org.playmore.common.transport.proto.RpcResponse;
-import org.playmore.common.transport.proto.RpcRouteMeta;
 import org.playmore.common.util.PmFuture;
 import org.playmore.common.transport.ChatRpcCmd;
 import org.playmore.common.transport.proto.ChatPublishRs;
@@ -204,8 +203,10 @@ public final class ChatRpcClient {
                 .setCmdId(cmdId)
                 .setRoleId(roleId);
         TransportBody.write(builder, rq);
-        Descriptors.FieldDescriptor route = rq.getDescriptorForType().findFieldByName("route_meta");
-        if (route != null && rq.hasField(route) && rq.getField(route) instanceof RpcRouteMeta meta) {
+        com.google.protobuf.Descriptors.FieldDescriptor route =
+                rq.getDescriptorForType().findFieldByName("route_meta");
+        if (route != null && rq.hasField(route)
+                && rq.getField(route) instanceof org.playmore.common.transport.proto.RpcRouteMeta meta) {
             builder.setRouteMeta(meta);
         }
         return builder.build();

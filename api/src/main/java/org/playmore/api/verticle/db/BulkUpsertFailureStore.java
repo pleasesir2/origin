@@ -10,77 +10,168 @@ import org.playmore.common.metrics.MetricsManager;
 import org.playmore.common.metrics.impl.MongoDbMetric;
 
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.CRC32;
 
 /**
- * 微批 bulkWrite 最终失败的持久化 WAL（JSONL 追加日志）—— 丢存档风险的最后防线。
+ * 微批 bulkWrite 最终失败的持久化 WAL（分片独占 Writer + Group Force + 前缀 Checkpoint/Compact）。
  * <p>
- * <b>解决的问题</b>：{@link BulkUpsertAggregator} 重试超限后的旧实现是「log.error + 丢弃」，
- * 意味着 MongoDB 长时间不可用期间的全部高频存档<b>静默蒸发</b>（3000 在线 × 每人 200ms
- * 节流，1 分钟即数万条增量）。本 WAL 把最终失败的操作以 JSONL 追加落盘：
+ * <b>核心保障</b>：
  * <ul>
- *   <li><b>追加</b>：每条 = {@code {"ts":..,"c":collection,"q":query,"u":update}}，即时 flush
- *       （失败路径本来就低频，持久性优先于吞吐）；</li>
- *   <li><b>回放</b>：启动时 / 周期重试时按<b>追加顺序</b>整表回放进聚合器（顺序即提交顺序，
- *       旧值先回放、新值后回放，天然保证「新值最终覆盖旧值」；聚合器按 (collection,_id)
- *       去重合并同窗口重复项）；全部回放成功才清空文件（部分成功不清，靠 $set 幂等重放）；</li>
- *   <li><b>只读保护</b>：文件字节数超过 {@code critical-threshold-bytes}（默认 64MB）时
- *       置只读标志 + 置位 {@link CircuitBreaker} CRITICAL —— 异步写路径快速拒绝
- *       （新存档不再进聚合器，避免 WAL 无界增长），强一致路径（saveNow/停服 ACK）不受影响；
- *       WAL 回放排空后自动解除只读并复位熔断。</li>
+ *   <li><b>分片独占 Writer</b>：每个 {@code MongoDbActor} 分片持有独立的 WAL 文件与独占写入句柄，
+ *       杜绝多分片共享同一文件导致的并发交错写与互删；</li>
+ *   <li><b>Group Force</b>：整批失败操作一次性序列化写入 {@link FileChannel} 并单次 {@code force(true)} 落盘；</li>
+ *   <li><b>明确 DURABLE 与 APPLIED ACK</b>：写入 WAL 仅返回 {@link AckStatus#DURABLE}（已落盘待重放）；
+ *       只有重放真正写入 MongoDB 并得到确认后才算 {@link AckStatus#APPLIED}；</li>
+ *   <li><b>交接不失保护 &amp; 前缀 Compact</b>：读取或交接给内存缓冲绝不清空 WAL；
+ *       {@link #checkpointUpTo(long)} / {@link #compactUpTo(long)} 仅移除 {@code seq <= committedSeq}
+ *       的已证明提交前缀，未提交尾部与并发新追加条目完整保留；</li>
+ *   <li><b>WAL 损坏/满时拒绝关键新变更</b>：CRC 校验失败、JSON 损坏、IO 异常或超过临界水位时，
+ *       立即置位 {@code readOnly/corrupted} 并触发 {@link CircuitBreaker} CRITICAL，拒绝新写，禁止声称成功后丢弃。</li>
  * </ul>
- * <p>
- * <b>指标</b>：{@code mongodb.bulk.wal.bytes}（Gauge）、{@code mongodb.bulk.wal.oldest.age.ms}
- * （Gauge，WAL 内最老条目年龄——「数据停留在文件里多久了」的直接观测）、
- * {@code mongodb.bulk.wal.append / .replayed / .replay.fail}（Counter）。
- * <p>
- * <b>线程模型</b>：append/replay 由所属 MongoDbActor 的 Verticle Context 线程串行调用；
- * sizeBytes/oldestAge 供 Prometheus 抓取线程读取，用 volatile 保证可见性。文件操作加
- * synchronized 兜底（防误用），正确用法下无竞争。
- * <p>
- * <b>配置</b>（{@code mongodb.bulkUpsert.failure-wal}）：
- * <pre>
- * mongodb.bulkUpsert.failure-wal {
- *   enabled = true
- *   dir = "data/mongo-bulk-failures"
- *   critical-threshold-bytes = 67108864   # 64MB，超过即只读保护 + CRITICAL
- * }
- * </pre>
  *
  * @author playmore
  */
-public final class BulkUpsertFailureStore {
+public final class BulkUpsertFailureStore implements AutoCloseable {
 
     private static final Logger log = LogManager.getLogger(BulkUpsertFailureStore.class);
 
-    /** WAL 文件名（目录可配）。 */
+    /** 默认 WAL 文件名（分片 0 兼容既有文件名，分片 >0 使用独立分片文件）。 */
     private static final String WAL_FILE_NAME = "bulk-failures.wal";
 
+    /** 进程内活跃独占 Writer 登记表（防止同一路径被多个实例并发写）。 */
+    private static final Set<Path> EXCLUSIVE_OWNERS = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 持久化确认状态。
+     */
+    public enum AckStatus {
+        /** 已确认写入 MongoDB（或经版本守卫证明同代际已落库） */
+        APPLIED,
+        /** 已持久化到分片独占 WAL 并完成 force 刷盘，但尚未应用到 MongoDB */
+        DURABLE,
+        /** 代际 / 围栏冲突，不可重试 */
+        CONFLICT,
+        /** WAL 只读/已满/已损坏，拒绝新变更 */
+        REJECTED,
+        /** MongoDB 与 WAL 均失败 */
+        FAILED,
+        /** 更新本身非法，按原增量重试不会成功 */
+        NON_RETRYABLE
+    }
+
+    /**
+     * 单条待写入 WAL 的失败操作。
+     */
+    public record FailureEntry(String collection, JsonObject query, JsonObject update) {
+    }
+
+    /**
+     * WAL 追加回执（明确 DURABLE 语义与分配的序号范围）。
+     */
+    public record AppendReceipt(AckStatus status, long firstSeq, long lastSeq, int count) {
+
+        public static AppendReceipt durable(long firstSeq, long lastSeq, int count) {
+            return new AppendReceipt(AckStatus.DURABLE, firstSeq, lastSeq, count);
+        }
+
+        public static AppendReceipt rejected() {
+            return new AppendReceipt(AckStatus.REJECTED, 0L, 0L, 0);
+        }
+
+        public static AppendReceipt failed() {
+            return new AppendReceipt(AckStatus.FAILED, 0L, 0L, 0);
+        }
+
+        public boolean isDurable() {
+            return status == AckStatus.DURABLE && count > 0;
+        }
+    }
+
+    /**
+     * WAL 中已持久化的条目（携带单调序号 {@code seq}）。
+     */
+    public record PersistedEntry(long seq, long ts, String collection, JsonObject query, JsonObject update, String rawLine) {
+    }
+
+    /**
+     * 写操作最终回执（供调用方区分 APPLIED、DURABLE、CONFLICT、REJECTED、FAILED）。
+     */
+    public record WriteReceipt(long seq, long attrVersion, long walSeq, AckStatus status) {
+
+        public boolean isApplied() {
+            return status == AckStatus.APPLIED;
+        }
+
+        public boolean isDurable() {
+            return status == AckStatus.DURABLE;
+        }
+
+        public boolean isConflict() {
+            return status == AckStatus.CONFLICT;
+        }
+
+        public boolean isNonRetryable() {
+            return status == AckStatus.NON_RETRYABLE;
+        }
+    }
+
+    private final int shardIndex;
     private final boolean enabled;
     private final Path walFile;
+    private final Path normalizedPath;
     private final long criticalThresholdBytes;
+    private final boolean exclusiveRegistered;
 
     /** WAL 文件字节数（volatile：Prometheus 抓取线程读，Actor 线程写）。 */
     private volatile long sizeBytes;
     /** WAL 最老条目的时间戳（毫秒；0 = WAL 为空）。 */
     private volatile long oldestEntryMs;
 
-    /** 只读保护标志（超过临界水位置位，WAL 排空解除）。 */
+    /** 只读保护标志（超过临界水位或损坏时置位，WAL 排空且健康时解除）。 */
     private volatile boolean readOnly;
+    /** WAL 文件或底层存储是否损坏。 */
+    private volatile boolean corrupted;
 
-    /** 追加写句柄（延迟打开，避免启用但从未失败时的空文件）。 */
-    private BufferedWriter writer;
+    /** 单调递增的 WAL 记录序号。 */
+    private long lastAssignedSeq;
+    /** 最近一次证明已提交到 MongoDB 的序号。 */
+    private volatile long lastCommittedSeq;
+    /** 累计执行 force(true) 的次数（供测试与诊断验证 Group Force）。 */
+    private volatile long forceCount;
 
-    private BulkUpsertFailureStore(boolean enabled, Path walFile, long criticalThresholdBytes) {
+    /** 分片独占追加写通道（延迟打开）。 */
+    private FileChannel channel;
+    private volatile boolean closed;
+
+    private BulkUpsertFailureStore(int shardIndex, boolean enabled, Path walFile,
+                                   long criticalThresholdBytes, boolean claimExclusive) {
+        this.shardIndex = shardIndex;
         this.enabled = enabled;
         this.walFile = walFile;
+        this.normalizedPath = walFile.toAbsolutePath().normalize();
         this.criticalThresholdBytes = criticalThresholdBytes;
+        if (claimExclusive && enabled) {
+            if (!EXCLUSIVE_OWNERS.add(this.normalizedPath)) {
+                throw new IllegalStateException("失败 WAL 分片 Writer 已被独占持有, shard="
+                        + shardIndex + ", file=" + this.normalizedPath);
+            }
+            this.exclusiveRegistered = true;
+        } else {
+            this.exclusiveRegistered = false;
+        }
     }
 
     /**
@@ -90,19 +181,36 @@ public final class BulkUpsertFailureStore {
     public interface ReplayHandler {
 
         /**
-         * 处理一条回放条目。抛出异常表示回放环境不可用（如 MongoDB 仍故障），
-         * {@link BulkUpsertFailureStore#replay(BulkUpsertFailureStore.ReplayHandler)}
-         * 会中止并保留文件待下次重试。
+         * 处理一条回放条目。抛出异常表示回放未完成，已成功的前缀会被 compact，未完成部分保留待下次重试。
          */
         void accept(String collection, JsonObject query, JsonObject update);
     }
 
     /**
-     * 从配置构建（{@code mongodb.bulkUpsert.failure-wal.*}）。
-     *
-     * @return 配置未启用时返回 null（调用方按「禁用」语义处理）
+     * 带显式 ACK 状态的 WAL 回放处理器。
+     * <p>返回 {@link AckStatus#APPLIED} 或 {@link AckStatus#CONFLICT} 时移除该条目。
+     * 返回 {@link AckStatus#NON_RETRYABLE} 时先把原文追加到旁路文件，再从主 WAL 移除，避免一条坏记录堵住后面的前缀。
+     * 其它状态或抛异常会停止推进，保留该条目及后续条目。
+     */
+    @FunctionalInterface
+    public interface AckReplayHandler {
+        AckStatus apply(PersistedEntry entry) throws Exception;
+    }
+
+    /**
+     * 从配置构建默认分片（shard 0）。
      */
     public static BulkUpsertFailureStore fromConfig() {
+        return fromConfig(0);
+    }
+
+    /**
+     * 按分片下标从配置构建独占 WAL 存储（{@code mongodb.bulkUpsert.failure-wal.*}）。
+     *
+     * @param shardIndex 分片下标
+     * @return 配置未启用时返回 null
+     */
+    public static BulkUpsertFailureStore fromConfig(int shardIndex) {
         boolean enabled = AppConfig.getBoolean("mongodb.bulkUpsert.failure-wal.enabled", true);
         if (!enabled) {
             return null;
@@ -110,66 +218,124 @@ public final class BulkUpsertFailureStore {
         String dir = AppConfig.getString("mongodb.bulkUpsert.failure-wal.dir", "data/mongo-bulk-failures");
         long threshold = AppConfig.getLong("mongodb.bulkUpsert.failure-wal.critical-threshold-bytes",
                 64L * 1024 * 1024);
+        Path walFile = resolveShardWalPath(Paths.get(dir), shardIndex);
         try {
-            Path walFile = Paths.get(dir, WAL_FILE_NAME);
             Files.createDirectories(walFile.getParent());
-            BulkUpsertFailureStore store = new BulkUpsertFailureStore(true, walFile, threshold);
-            // 启动时恢复内存水位（文件可能残留上次未排空的失败记录）
+            // 已存在同路径残留登记时先尝试释放（兼容测试中未显式 close 的重建）
+            EXCLUSIVE_OWNERS.remove(walFile.toAbsolutePath().normalize());
+            BulkUpsertFailureStore store = new BulkUpsertFailureStore(shardIndex, true, walFile, threshold, true);
             store.refreshStats();
             store.registerGauges();
             if (store.sizeBytes > 0) {
-                log.warn("[BulkFailureWal] 启动时检测到未排空的失败 WAL: file={}, bytes={}，将进入回放重试",
-                        walFile, store.sizeBytes);
+                log.warn("[BulkFailureWal] 启动时检测到未排空的失败 WAL: shard={}, file={}, bytes={}，将进入回放重试",
+                        shardIndex, walFile, store.sizeBytes);
             }
             return store;
-        } catch (IOException e) {
-            // WAL 自身不可用：不能让存档主链路挂掉——降级为「禁用 + ERROR 告警」
-            log.error("[BulkFailureWal] WAL 初始化失败，失败兜底降级为丢弃告警: {}", e.getMessage(), e);
-            return null;
+        } catch (Exception e) {
+            log.error("[BulkFailureWal] WAL 初始化失败，置 CRITICAL 保护: shard={}, error={}",
+                    shardIndex, e.getMessage(), e);
+            BulkUpsertFailureStore broken = new BulkUpsertFailureStore(shardIndex, true, walFile, threshold, false);
+            broken.markCorrupted("WAL init failed: " + e.getMessage(), e);
+            return broken;
         }
     }
 
-    // ==================== 追加（失败路径） ====================
+    static Path resolveShardWalPath(Path dir, int shardIndex) {
+        if (shardIndex <= 0) {
+            return dir.resolve(WAL_FILE_NAME);
+        }
+        return dir.resolve("bulk-failures-shard-" + shardIndex + ".wal");
+    }
+
+    // ==================== 追加（失败路径：Group Force + 明确 DURABLE 回执） ====================
 
     /**
-     * 追加一条最终失败的写操作。
+     * 追加一条最终失败的写操作（单条亦执行 force 刷盘）。
      *
-     * @param collection 集合名
-     * @param query      更新条件（含 _id）
-     * @param update     更新操作（含 $set/$unset）
-     * @return true = 已落盘；false = WAL 禁用/只读/写入失败（调用方退回丢弃告警语义）
+     * @return true = 已落盘（DURABLE）；false = WAL 禁用/只读/损坏/写入失败
      */
     public synchronized boolean append(String collection, JsonObject query, JsonObject update) {
-        if (!enabled || readOnly) {
-            return false;
+        return appendWithAck(collection, query, update).isDurable();
+    }
+
+    /**
+     * 追加单条并返回明确回执。
+     */
+    public synchronized AppendReceipt appendWithAck(String collection, JsonObject query, JsonObject update) {
+        if (collection == null || query == null || update == null) {
+            return AppendReceipt.rejected();
         }
-        JsonObject line = new JsonObject()
-                .put("ts", System.currentTimeMillis())
-                .put("c", collection)
-                .put("q", query)
-                .put("u", update);
+        return appendBatchWithAck(List.of(new FailureEntry(collection, query, update)));
+    }
+
+    /**
+     * 批量追加并执行一次 Group Force（{@code FileChannel.force(true)}）。
+     *
+     * @param entries 待写入的失败操作列表
+     * @return 追加回执（成功时为 {@link AckStatus#DURABLE}）
+     */
+    public synchronized AppendReceipt appendBatchWithAck(List<FailureEntry> entries) {
+        if (!enabled || closed || readOnly || corrupted) {
+            return AppendReceipt.rejected();
+        }
+        if (entries == null || entries.isEmpty()) {
+            return AppendReceipt.rejected();
+        }
+        long now = System.currentTimeMillis();
+        StringBuilder batchBuilder = new StringBuilder(entries.size() * 160);
+        long firstSeq = 0L;
+        long lastSeq = 0L;
+        int validCount = 0;
+
+        for (FailureEntry entry : entries) {
+            if (entry == null || entry.collection() == null || entry.query() == null || entry.update() == null) {
+                continue;
+            }
+            long seq = ++lastAssignedSeq;
+            if (firstSeq == 0L) {
+                firstSeq = seq;
+            }
+            lastSeq = seq;
+            validCount++;
+            long crc = computeCrc(seq, now, entry.collection(), entry.query(), entry.update());
+            JsonObject line = new JsonObject()
+                    .put("seq", seq)
+                    .put("ts", now)
+                    .put("c", entry.collection())
+                    .put("q", entry.query())
+                    .put("u", entry.update())
+                    .put("crc", crc);
+            batchBuilder.append(line.encode()).append('\n');
+        }
+        if (validCount == 0) {
+            return AppendReceipt.rejected();
+        }
+
+        byte[] bytes = batchBuilder.toString().getBytes(StandardCharsets.UTF_8);
         try {
-            if (writer == null) {
-                writer = Files.newBufferedWriter(walFile, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            ensureChannelOpen();
+            ByteBuffer buffer = ByteBuffer.wrap(bytes);
+            while (buffer.hasRemaining()) {
+                channel.write(buffer);
             }
-            String json = line.encode();
-            writer.write(json);
-            // 显式 \n（而非 BufferedWriter.newLine() 的平台相关 \r\n）：
-            // 保证「内存字节数核算 == 磁盘文件字节数」，跨平台一致且 JSONL 标准兼容
-            writer.write('\n');
-            writer.flush();
-            sizeBytes += json.length() + 1;
+            // Group Force：整批只执行一次物理刷盘
+            channel.force(true);
+            forceCount++;
+            sizeBytes += bytes.length;
             if (oldestEntryMs == 0L) {
-                oldestEntryMs = line.getLong("ts");
+                oldestEntryMs = now;
             }
-            MetricsManager.increment(MongoDbMetric.BULK_WAL_APPEND, "collection", collection);
+            for (FailureEntry entry : entries) {
+                if (entry != null && entry.collection() != null) {
+                    MetricsManager.increment(MongoDbMetric.BULK_WAL_APPEND, "collection", entry.collection());
+                }
+            }
             checkCriticalThreshold();
-            return true;
+            return AppendReceipt.durable(firstSeq, lastSeq, validCount);
         } catch (IOException e) {
-            log.error("[BulkFailureWal] WAL 追加失败（退回丢弃语义）: collection={}, error={}",
-                    collection, e.getMessage());
-            return false;
+            lastAssignedSeq -= validCount;
+            markCorrupted("WAL append/force failed: " + e.getMessage(), e);
+            return AppendReceipt.failed();
         }
     }
 
@@ -177,82 +343,267 @@ public final class BulkUpsertFailureStore {
     private void checkCriticalThreshold() {
         if (!readOnly && criticalThresholdBytes > 0 && sizeBytes >= criticalThresholdBytes) {
             readOnly = true;
-            log.error("[BulkFailureWal] 失败 WAL 超过临界水位 {}B（当前 {}B），置只读保护并熔断 CRITICAL；"
-                    + "异步存档将被快速拒绝直至 WAL 回放排空", criticalThresholdBytes, sizeBytes);
-            try {
-                CircuitBreaker.trip(OverloadLevel.CRITICAL,
-                        "mongo bulk failure WAL over threshold: " + sizeBytes + "B", "bulk-failure-wal");
-            } catch (Throwable t) {
-                log.error("[BulkFailureWal] 熔断置位失败（不影响只读保护）: {}", t.getMessage());
-            }
+            log.error("[BulkFailureWal] 失败 WAL 超过临界水位 {}B（当前 {}B, shard={}），置只读保护并熔断 CRITICAL；"
+                    + "关键新变更与异步存档将被拒绝直至 WAL 回放排空", criticalThresholdBytes, sizeBytes, shardIndex);
+            tripCritical("mongo bulk failure WAL over threshold: " + sizeBytes + "B");
         }
     }
 
-    // ==================== 回放（恢复路径） ====================
+    private void markCorrupted(String reason, Throwable cause) {
+        this.corrupted = true;
+        this.readOnly = true;
+        closeChannelQuietly();
+        log.error("[BulkFailureWal] 失败 WAL 损坏或不可用（shard={}, file={}），已拒绝新写并置 CRITICAL: {}",
+                shardIndex, walFile, reason, cause);
+        tripCritical("mongo bulk failure WAL corrupted: " + reason);
+    }
+
+    private static void tripCritical(String reason) {
+        try {
+            CircuitBreaker.trip(OverloadLevel.CRITICAL, reason, "bulk-failure-wal");
+        } catch (Throwable t) {
+            log.error("[BulkFailureWal] 熔断置位失败（不影响只读保护）: {}", t.getMessage());
+        }
+    }
+
+    // ==================== 读取与回放（交接不删文件，仅移除已证明提交的前缀） ====================
 
     /**
-     * 按追加顺序回放全部 WAL 条目；<b>全部成功</b>后才清空文件并解除只读。
-     * <p>
-     * handler 抛异常（如 MongoDB 仍不可用）时立即中止，已回放的条目留在文件中
-     * （下次重试会重复回放——玩家存档的 $set 幂等，重复回放结果一致）。
-     *
-     * @param handler 条目消费者（collection, query, update）
-     * @return 成功回放并清空的条目数（0 = 无条目或回放失败）
+     * 读取当前 WAL 中所有待回放条目（<b>只读不删</b>，交接期间持久保护不丢失）。
      */
-    public synchronized int replay(ReplayHandler handler) {
-        if (!enabled || sizeBytes <= 0) {
-            return 0;
+    public synchronized List<PersistedEntry> readPending() throws IOException {
+        recoverTempFileIfNeeded();
+        if (!Files.exists(walFile) || Files.size(walFile) == 0L) {
+            return List.of();
         }
-        int replayed = 0;
+        List<PersistedEntry> entries = new ArrayList<>();
+        long syntheticSeq = 0L;
         try (BufferedReader reader = Files.newBufferedReader(walFile, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.isBlank()) {
                     continue;
                 }
-                JsonObject entry = new JsonObject(line);
-                handler.accept(entry.getString("c"), entry.getJsonObject("q"), entry.getJsonObject("u"));
-                replayed++;
+                PersistedEntry parsed = parseAndVerifyLine(line, ++syntheticSeq);
+                entries.add(parsed);
+                if (parsed.seq() > lastAssignedSeq) {
+                    lastAssignedSeq = parsed.seq();
+                }
             }
-        } catch (IOException e) {
-            log.error("[BulkFailureWal] WAL 读取失败，保留文件待下次重试: {}", e.getMessage());
-            MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAY_FAIL);
-            return 0;
-        } catch (RuntimeException e) {
-            // handler 抛出（Mongo 不可用等）：中止回放，保留文件
-            log.error("[BulkFailureWal] WAL 回放中断（已回放 {} 条，文件保留待重试）: {}", replayed, e.getMessage());
-            MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAY_FAIL);
-            return 0;
+        } catch (CorruptedWalException e) {
+            markCorrupted(e.getMessage(), e);
+            throw e;
         }
-        // 全部回放成功：清空文件、复位水位与只读
-        clearQuietly();
-        MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAYED, replayed);
-        log.info("[BulkFailureWal] WAL 回放完成并清空: entries={}", replayed);
-        return replayed;
+        return entries;
     }
 
-    /** 清空 WAL 文件并复位全部水位/只读状态。 */
-    private void clearQuietly() {
+    /**
+     * 带显式 ACK 的回放：逐条（或由调用方落库确认后）返回 {@link AckStatus}。
+     * 已证明的 {@link AckStatus#APPLIED} / {@link AckStatus#CONFLICT}，以及已隔离的
+     * {@link AckStatus#NON_RETRYABLE}，从连续前缀里移除。返回值只计前两类。
+     */
+    public synchronized int replayWithAck(AckReplayHandler handler) {
+        if (!enabled || sizeBytes <= 0 || corrupted) {
+            return 0;
+        }
+        Objects.requireNonNull(handler, "handler");
+        final List<PersistedEntry> snapshot;
         try {
-            closeWriterQuietly();
-            Files.write(walFile, new byte[0], StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            snapshot = readPending();
         } catch (IOException e) {
-            log.warn("[BulkFailureWal] WAL 清空失败（下次启动会重复回放，$set 幂等安全）: {}", e.getMessage());
+            log.error("[BulkFailureWal] WAL 读取失败，保留文件待下次重试: shard={}, error={}",
+                    shardIndex, e.getMessage());
+            MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAY_FAIL);
+            return 0;
         }
-        sizeBytes = 0;
-        oldestEntryMs = 0;
-        if (readOnly) {
-            readOnly = false;
-            log.warn("[BulkFailureWal] WAL 已排空，解除只读保护");
+        if (snapshot.isEmpty()) {
+            return 0;
+        }
+
+        long provenSeq = 0L;
+        int committedCount = 0;
+        int removedCount = 0;
+        boolean aborted = false;
+
+        for (PersistedEntry entry : snapshot) {
             try {
-                CircuitBreaker.reset("bulk failure WAL drained", "bulk-failure-wal");
-            } catch (Throwable t) {
-                log.debug("[BulkFailureWal] 熔断复位失败: {}", t.getMessage());
+                AckStatus ack = handler.apply(entry);
+                if (ack == AckStatus.APPLIED || ack == AckStatus.CONFLICT) {
+                    provenSeq = entry.seq();
+                    committedCount++;
+                    removedCount++;
+                } else if (ack == AckStatus.NON_RETRYABLE) {
+                    if (!quarantine(entry)) {
+                        aborted = true;
+                        break;
+                    }
+                    provenSeq = entry.seq();
+                    removedCount++;
+                } else {
+                    aborted = true;
+                    log.warn("[BulkFailureWal] WAL 条目未获 APPLIED 确认（status={}），停止推进前缀: shard={}, seq={}",
+                            ack, shardIndex, entry.seq());
+                    break;
+                }
+            } catch (Exception e) {
+                aborted = true;
+                log.error("[BulkFailureWal] WAL 回放中断（已确认 {} 条，未提交后缀保留待重试）: shard={}, seq={}, error={}",
+                        committedCount, shardIndex, entry.seq(), e.getMessage());
+                break;
             }
+        }
+
+        if (removedCount > 0) {
+            checkpointUpTo(provenSeq);
+        }
+        if (committedCount > 0) {
+            MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAYED, committedCount);
+        }
+        if (aborted) {
+            MetricsManager.increment(MongoDbMetric.BULK_WAL_REPLAY_FAIL);
+        }
+        return committedCount;
+    }
+
+    /**
+     * 把无法按原样重试的条目追加到旁路文件。失败时主 WAL 必须留着这条，不能先删。
+     */
+    private boolean quarantine(PersistedEntry entry) {
+        Path dead = walFile.resolveSibling(walFile.getFileName().toString() + ".dead");
+        try {
+            byte[] bytes = (entry.rawLine() + "\n").getBytes(StandardCharsets.UTF_8);
+            try (FileChannel deadChannel = FileChannel.open(dead,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+                ByteBuffer buf = ByteBuffer.wrap(bytes);
+                while (buf.hasRemaining()) {
+                    deadChannel.write(buf);
+                }
+                deadChannel.force(true);
+            }
+            MetricsManager.increment(MongoDbMetric.BULK_WAL_QUARANTINE);
+            log.error("[BulkFailureWal] 条目无法按原样重试，已隔离并不再阻塞前缀: shard={}, seq={}, file={}",
+                    shardIndex, entry.seq(), dead);
+            return true;
+        } catch (IOException e) {
+            log.error("[BulkFailureWal] 隔离失败，条目留在主 WAL: shard={}, seq={}, error={}",
+                    shardIndex, entry.seq(), e.getMessage());
+            return false;
         }
     }
 
-    // ==================== 观测 ====================
+    /**
+     * 按追加顺序回放 WAL 条目；若中途失败，<b>只移除已成功证明提交的前缀</b>，保留未提交后缀。
+     *
+     * @param handler 条目消费者
+     * @return 本轮成功提交并从 WAL 移除的条目数
+     */
+    public synchronized int replay(ReplayHandler handler) {
+        Objects.requireNonNull(handler, "handler");
+        return replayWithAck(entry -> {
+            handler.accept(entry.collection(), entry.query(), entry.update());
+            return AckStatus.APPLIED;
+        });
+    }
+
+    /**
+     * Checkpoint / Compact：仅从 WAL 中移除 {@code seq <= committedSeq} 的已证明提交前缀，
+     * 保留 {@code seq > committedSeq} 的未提交记录（含回放期间新追加的记录）。
+     *
+     * @param committedSeq 已证明在 MongoDB 提交的最大 WAL 序号
+     * @return 实际移除的记录数
+     */
+    public synchronized int checkpointUpTo(long committedSeq) {
+        return compactUpTo(committedSeq);
+    }
+
+    /**
+     * Compact：仅移除 {@code seq <= committedSeq} 的前缀记录。
+     */
+    public synchronized int compactUpTo(long committedSeq) {
+        if (committedSeq <= 0L || corrupted) {
+            return 0;
+        }
+        List<PersistedEntry> current;
+        try {
+            current = readPending();
+        } catch (IOException e) {
+            log.error("[BulkFailureWal] compact 读取失败，保留原文件: shard={}, error={}", shardIndex, e.getMessage());
+            return 0;
+        }
+        if (current.isEmpty()) {
+            return 0;
+        }
+
+        List<PersistedEntry> remaining = new ArrayList<>();
+        int removed = 0;
+        for (PersistedEntry entry : current) {
+            if (entry.seq() <= committedSeq) {
+                removed++;
+            } else {
+                remaining.add(entry);
+            }
+        }
+        if (removed == 0) {
+            return 0;
+        }
+
+        closeChannelQuietly();
+        try {
+            if (remaining.isEmpty()) {
+                try (FileChannel trunc = FileChannel.open(walFile,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    trunc.force(true);
+                }
+                Files.deleteIfExists(tempWalPath());
+                sizeBytes = 0L;
+                oldestEntryMs = 0L;
+            } else {
+                StringBuilder sb = new StringBuilder(remaining.size() * 160);
+                for (PersistedEntry entry : remaining) {
+                    sb.append(entry.rawLine()).append('\n');
+                }
+                byte[] remBytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+                Path tmpFile = tempWalPath();
+                try (FileChannel tmpChannel = FileChannel.open(tmpFile,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    ByteBuffer buf = ByteBuffer.wrap(remBytes);
+                    while (buf.hasRemaining()) {
+                        tmpChannel.write(buf);
+                    }
+                    tmpChannel.force(true);
+                }
+                try (FileChannel mainChannel = FileChannel.open(walFile,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    ByteBuffer buf = ByteBuffer.wrap(remBytes);
+                    while (buf.hasRemaining()) {
+                        mainChannel.write(buf);
+                    }
+                    mainChannel.force(true);
+                }
+                Files.deleteIfExists(tmpFile);
+                sizeBytes = remBytes.length;
+                oldestEntryMs = remaining.getFirst().ts();
+            }
+            lastCommittedSeq = Math.max(lastCommittedSeq, committedSeq);
+            if (readOnly && !corrupted && (criticalThresholdBytes <= 0 || sizeBytes < criticalThresholdBytes)) {
+                readOnly = false;
+                log.warn("[BulkFailureWal] WAL 水位已回落（bytes={}），解除只读保护, shard={}", sizeBytes, shardIndex);
+                try {
+                    CircuitBreaker.reset("bulk failure WAL drained below threshold", "bulk-failure-wal");
+                } catch (Throwable t) {
+                    log.debug("[BulkFailureWal] 熔断复位失败: {}", t.getMessage());
+                }
+            }
+            log.info("[BulkFailureWal] WAL 前缀 compact 完成: shard={}, committedSeq={}, removed={}, remaining={}, bytes={}",
+                    shardIndex, committedSeq, removed, remaining.size(), sizeBytes);
+            return removed;
+        } catch (IOException e) {
+            markCorrupted("WAL compact failed: " + e.getMessage(), e);
+            return 0;
+        }
+    }
+
+    // ==================== 观测与状态 ====================
 
     /** 当前 WAL 字节数（Gauge 供体）。 */
     public long sizeBytes() {
@@ -265,14 +616,39 @@ public final class BulkUpsertFailureStore {
         return oldest == 0L ? 0L : System.currentTimeMillis() - oldest;
     }
 
-    /** 只读保护是否生效（异步写应快速拒绝）。 */
+    /** 只读保护是否生效。 */
     public boolean isReadOnly() {
         return readOnly;
+    }
+
+    /** WAL 是否已损坏。 */
+    public boolean isCorrupted() {
+        return corrupted;
+    }
+
+    /** 是否应拒绝关键新变更（只读满水位或文件损坏）。 */
+    public boolean isRejectingWrites() {
+        return !enabled || closed || readOnly || corrupted;
     }
 
     /** 是否有条目待回放。 */
     public boolean hasPending() {
         return sizeBytes > 0;
+    }
+
+    /** 所属分片下标。 */
+    public int shardIndex() {
+        return shardIndex;
+    }
+
+    /** 累计 force(true) 次数（供验证 Group Force）。 */
+    public long forceCount() {
+        return forceCount;
+    }
+
+    /** 最近一次确认提交的 WAL 序号。 */
+    public long lastCommittedSeq() {
+        return lastCommittedSeq;
     }
 
     /** 仅供单测：直接置只读标志。 */
@@ -286,20 +662,66 @@ public final class BulkUpsertFailureStore {
     }
 
     /**
-     * 仅供单测：按指定目录与临界水位构建（绕过 AppConfig）。
+     * 仅供单测：按指定目录与临界水位构建（默认分片 0）。
      */
     static BulkUpsertFailureStore forTest(Path dir, long criticalThresholdBytes) throws IOException {
-        Path walFile = dir.resolve(WAL_FILE_NAME);
+        return forTest(dir, 0, criticalThresholdBytes, false);
+    }
+
+    /**
+     * 仅供单测：按指定目录、分片下标与是否开启独占锁校验构建。
+     */
+    static BulkUpsertFailureStore forTest(Path dir, int shardIndex, long criticalThresholdBytes,
+                                          boolean enforceExclusive) throws IOException {
+        Path walFile = resolveShardWalPath(dir, shardIndex);
         Files.createDirectories(dir);
-        BulkUpsertFailureStore store = new BulkUpsertFailureStore(true, walFile, criticalThresholdBytes);
+        if (!enforceExclusive) {
+            EXCLUSIVE_OWNERS.remove(walFile.toAbsolutePath().normalize());
+        }
+        BulkUpsertFailureStore store = new BulkUpsertFailureStore(
+                shardIndex, true, walFile, criticalThresholdBytes, enforceExclusive);
         store.refreshStats();
         return store;
     }
 
+    @Override
+    public synchronized void close() {
+        closed = true;
+        closeChannelQuietly();
+        if (exclusiveRegistered) {
+            EXCLUSIVE_OWNERS.remove(normalizedPath);
+        }
+    }
+
     // ==================== 内部工具 ====================
 
-    /** 启动时从磁盘恢复字节数与最老条目时间戳。 */
+    private Path tempWalPath() {
+        return walFile.resolveSibling(walFile.getFileName().toString() + ".tmp");
+    }
+
+    private void recoverTempFileIfNeeded() throws IOException {
+        Path tmp = tempWalPath();
+        if (Files.exists(tmp)) {
+            long tmpSize = Files.size(tmp);
+            long mainSize = Files.exists(walFile) ? Files.size(walFile) : 0L;
+            if (mainSize == 0L && tmpSize > 0L) {
+                byte[] bytes = Files.readAllBytes(tmp);
+                try (FileChannel ch = FileChannel.open(walFile,
+                        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                    ByteBuffer buf = ByteBuffer.wrap(bytes);
+                    while (buf.hasRemaining()) {
+                        ch.write(buf);
+                    }
+                    ch.force(true);
+                }
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    /** 启动时从磁盘恢复字节数、最老条目时间戳、序号并校验完整性。 */
     private void refreshStats() throws IOException {
+        recoverTempFileIfNeeded();
         if (!Files.exists(walFile)) {
             return;
         }
@@ -307,16 +729,64 @@ public final class BulkUpsertFailureStore {
         if (sizeBytes == 0) {
             return;
         }
-        // 只需第一行的时间戳（最老条目）
-        try (BufferedReader reader = Files.newBufferedReader(walFile, StandardCharsets.UTF_8)) {
-            String first = reader.readLine();
-            if (first != null && !first.isBlank()) {
-                oldestEntryMs = new JsonObject(first).getLong("ts", 0L);
+        try {
+            List<PersistedEntry> entries = readPending();
+            if (!entries.isEmpty()) {
+                oldestEntryMs = entries.getFirst().ts();
+                lastAssignedSeq = entries.getLast().seq();
             }
+            checkCriticalThreshold();
+        } catch (CorruptedWalException e) {
+            // readPending 已调用 markCorrupted 置位 corrupted/readOnly 并触发 CRITICAL，保持该保护态返回实例
         }
     }
 
-    /** 注册 WAL 水位 Gauge（幂等性由「只 fromConfig 一次」保证）。 */
+    private PersistedEntry parseAndVerifyLine(String line, long fallbackSeq) throws CorruptedWalException {
+        final JsonObject obj;
+        try {
+            obj = new JsonObject(line);
+        } catch (Exception e) {
+            throw new CorruptedWalException("Invalid JSON in failure WAL: " + e.getMessage(), e);
+        }
+        String collection = obj.getString("c");
+        JsonObject query;
+        JsonObject update;
+        try {
+            query = obj.getJsonObject("q");
+            update = obj.getJsonObject("u");
+        } catch (Exception e) {
+            throw new CorruptedWalException("Invalid query/update field in failure WAL", e);
+        }
+        if (collection == null || collection.isBlank() || query == null || update == null) {
+            throw new CorruptedWalException("Missing required c/q/u fields in failure WAL");
+        }
+        long seq = obj.getLong("seq", fallbackSeq);
+        long ts = obj.getLong("ts", 0L);
+        Object crcObj = obj.getValue("crc");
+        if (crcObj instanceof Number crcNum) {
+            long expected = computeCrc(seq, ts, collection, query, update);
+            if (crcNum.longValue() != expected) {
+                throw new CorruptedWalException("CRC mismatch in failure WAL at seq=" + seq
+                        + ", expected=" + expected + ", actual=" + crcNum.longValue());
+            }
+        }
+        return new PersistedEntry(seq, ts, collection, query, update, line);
+    }
+
+    private static long computeCrc(long seq, long ts, String collection, JsonObject query, JsonObject update) {
+        CRC32 crc = new CRC32();
+        String payload = seq + "|" + ts + "|" + collection + "|" + query.encode() + "|" + update.encode();
+        crc.update(payload.getBytes(StandardCharsets.UTF_8));
+        return crc.getValue();
+    }
+
+    private void ensureChannelOpen() throws IOException {
+        if (channel == null || !channel.isOpen()) {
+            channel = FileChannel.open(walFile,
+                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+        }
+    }
+
     private void registerGauges() {
         try {
             MetricsManager.gauge(MongoDbMetric.BULK_WAL_BYTES, this, BulkUpsertFailureStore::sizeBytes);
@@ -326,14 +796,26 @@ public final class BulkUpsertFailureStore {
         }
     }
 
-    private void closeWriterQuietly() {
-        if (writer != null) {
+    private void closeChannelQuietly() {
+        if (channel != null) {
             try {
-                writer.close();
+                channel.close();
             } catch (IOException ignored) {
-                // 关闭失败不影响清空逻辑
             }
-            writer = null;
+            channel = null;
+        }
+    }
+
+    /**
+     * WAL 文件损坏异常。
+     */
+    public static final class CorruptedWalException extends IOException {
+        public CorruptedWalException(String message) {
+            super(message);
+        }
+
+        public CorruptedWalException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

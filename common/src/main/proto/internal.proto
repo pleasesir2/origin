@@ -65,6 +65,12 @@ message PbMongoOperateMsg {
     // 为 true 时，updateOne 的守卫一条都没匹配到必须失败，不得按成功回包。
     // 待回放写回使用；普通存档保持默认 false（0 修改只记观测）。
     bool require_match = 13;
+
+    // 这条 update 已经是该文档的累计增量（后到的整份替换先到的）。
+    // 控制信息只放在消息上，禁止再写进 update 顶层，否则同步单条写会被驱动直接拒绝。
+    bool cumulative = 14;
+    // 调用方单调提交序号。与 cumulative 一样只走消息，不进 Mongo 文档。
+    int64 seq = 15;
 }
 
 // ==================== RPC 直通 EventBus 转发 ====================
