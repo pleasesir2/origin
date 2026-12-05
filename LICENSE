@@ -2,19 +2,23 @@
 
 Copyright (c) 2026 pleasesir2
 
-This software is a paid commercial product. All rights are reserved.
+All rights reserved.
 
-Permission to use, copy, modify, or distribute this software is granted only
-under a paid commercial license issued by pleasesir2. No other license is
-granted, including any license that previously applied to a source tree this
-work was derived from.
+Using this software as a commercial edition requires the prior written consent
+of the developer, pleasesir2, personally. No other person may give that consent.
+Consent is given only by a cooperation agreement with pleasesir2. The agreement
+must include a cooperation fee. The fee, scope, and term are those written in
+the agreement.
 
-Without that paid license, you may not:
+Reading this repository does not grant a commercial license.
 
-- use the software in production or for any commercial purpose
+Without that personal consent and a cooperation agreement that includes the
+cooperation fee, you may not:
+
+- use the software as a commercial edition, in production, or for any commercial purpose
+- sell, sublicense, host, or operate it as a commercial product
 - copy or redistribute the source or binaries
 - modify the software or create derivative works
-- sublicense the software to any third party
 
 The software is provided "AS IS", without warranty of any kind, express or
 implied, including but not limited to the warranties of merchantability,
@@ -29,11 +33,18 @@ licenses. Those licenses do not extend to the rest of this software.
 
 版权所有 (c) 2026 pleasesir2
 
-本软件为有偿商业产品。保留一切权利。
+保留一切权利。
 
-只有在取得 pleasesir2 签发的付费商业许可之后，才可以安装、使用、复制、修改或分发本软件。除此之外不授予任何许可。
+把本软件当作商业版使用，必须事先取得开发者 pleasesir2 本人的书面同意。其他人不能代为同意。同意只通过与 pleasesir2 签订的合作协议作出。该协议必须包含合作费用。费用、范围和期限以协议书面约定为准。
 
-未取得该付费许可时，不得将本软件用于生产或任何商业用途，不得复制或再分发源码与二进制，不得修改或创作衍生作品，不得再许可给第三方。
+阅读本仓库不构成商业许可。
+
+未取得本人书面同意、且未签订包含合作费用的合作协议时，不得：
+
+- 将本软件作为商业版用于生产或任何商业用途
+- 出售、再许可、托管或作为商业产品运营
+- 复制或再分发源码与二进制
+- 修改本软件或创作衍生作品
 
 本软件按「现状」提供，不附带任何明示或默示担保，包括适销性、特定用途适用性与不侵权。因使用本软件引起的索赔、损害或其他责任，pleasesir2 不承担责任。
 

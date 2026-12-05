@@ -218,4 +218,4 @@ etcd {
 
 ## 📄 License
 
-This project is licensed under the [commercial license](LICENSE).
+Commercial use requires the prior written consent of the developer (pleasesir2) and a cooperation agreement that includes a cooperation fee. See [LICENSE](LICENSE).

@@ -36,8 +36,8 @@ profiler/
 
 ## 许可证合规（重要）
 
-async-profiler 采用 **Apache License 2.0**，与本工程许可证一致，允许在项目内打包分发。
-义务仅为：保留其 `LICENSE`（安装时会自动复制为 `LICENSE.async-profiler`）与版权声明。
+async-profiler 采用 **Apache License 2.0**。该许可只覆盖 async-profiler 自身。本工程其余部分适用仓库根目录的[商业许可](../../LICENSE)：当作商业版使用须经开发者 pleasesir2 本人书面同意，并签订包含合作费用的合作协议。
+允许在项目内打包分发 async-profiler。义务是：保留其 `LICENSE`（安装时会自动复制为 `LICENSE.async-profiler`）与版权声明。
 请勿删除该文件。
 
 ## 使用流程
